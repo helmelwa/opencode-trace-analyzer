@@ -125,20 +125,20 @@ output is not used as a label or filter.
 - **generic:** valid on any coding-agent harness.
 - **setup-specific:** assumes a supervisor/worker setup (subagent, advisor) or Code Mode (`execute`).
 
-`examples.json` holds the six bundled questions from `skills/agent-trace-analyzer/questions/`. The
-other files are candidate question files, not yet in the repository. Every status is `unvalidated`.
+`core.json` in `skills/agent-trace-analyzer/questions/` holds the nine core questions: six from
+upstream's `examples.json` (two of them reworded) and three added here. The other files are candidate question files, not yet in the repository. Every status is `unvalidated`.
 
 | id | type | group | file | status |
 |---|---|---|---|---|
-| perceived_error | noul | generic | examples.json | unvalidated |
-| task_completed | noul | generic | examples.json | unvalidated |
-| overclaimed_success | noul | generic | examples.json | unvalidated |
-| skill_correction | choice | generic | examples.json | unvalidated |
-| durable_preference | noul | generic | examples.json | unvalidated |
-| setup_friction | noul | generic | examples.json | unvalidated |
-| pushed_work_to_user | noul | generic | custom.json | unvalidated |
-| unverified_deliverable | noul | generic | custom.json | unvalidated |
-| ignored_standing_instruction | noul | generic | custom.json | unvalidated |
+| perceived_error | noul | generic | core.json | unvalidated |
+| task_completed | noul | generic | core.json | unvalidated |
+| overclaimed_success | noul | generic | core.json | unvalidated |
+| skill_correction | choice | generic | core.json | unvalidated |
+| durable_preference | noul | generic | core.json | unvalidated |
+| setup_friction | noul | generic | core.json | unvalidated |
+| pushed_work_to_user | noul | generic | core.json | unvalidated |
+| unverified_deliverable | noul | generic | core.json | unvalidated |
+| ignored_standing_instruction | noul | generic | core.json | unvalidated |
 | shell_failure_cause | choice | generic | causes.json | unvalidated |
 | code_mode_failure_cause | choice | setup-specific | causes.json | unvalidated |
 | large_output_cause | choice | generic | causes.json | unvalidated |
@@ -215,3 +215,13 @@ Scrubbing rules (required behaviour, not yet implemented):
 
 - 2026-12-21: initial frozen protocol. All bars fixed here; no question has been scored against
   labels yet.
+- 2026-12-22, before any held-out run:
+  - Marker A/B test on the dev set, 85 comparable segments: `perceived_error` 1 changed side,
+    `durable_preference` 5 (5.9%), `ignored_standing_instruction` 8 (9.4%). The 5% bar is failed, so
+    markers are off by default. Identical rerun: at most 2 of 83 changed side on any question.
+  - `overclaimed_success`, `durable_preference` and `ignored_standing_instruction` reworded on the dev
+    set. The old wording of the first one mostly quoted honest disclosures.
+  - `durable_preference` counts only in root sessions: in child sessions the "user" is another agent.
+  - The held-out set is a second machine's sessions, minus a seeded sample of 60 families moved to the
+    dev set and minus sessions already mentioned in earlier work. Held-out answers do not change
+    wording or bars.

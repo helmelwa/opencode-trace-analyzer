@@ -1,0 +1,76 @@
+{
+  "perceived_error": {
+    "type": "noul",
+    "instructions": "Is there evidence that the user perceived the coding agent to make an error: a mistake, a misunderstanding of the request, or taking the work in the wrong direction? Judge from the user's side of the conversation, whether or not any tool call returned an error. The error must be attributable to the agent's own work or understanding.",
+    "criteria": {
+      "true": "The user corrected the agent, repeated or rephrased a request because the agent got it wrong, rejected or reverted the agent's action, or interrupted or declined a proposed tool call. Or the agent contradicted itself, acknowledged a mistake, kept misunderstanding, or left the outcome unresolved.",
+      "false": "No such evidence. Not errors: a tool failure the agent fixed on its own with no sign the user noticed or objected; the user changing their mind or adding new requirements; the user asking for a follow-up or a re-check; and problems the user or something outside the session caused, such as the user saying they reverted or edited files themselves."
+    }
+  },
+  "task_completed": {
+    "type": "noul",
+    "instructions": "By the end of the session, was what the user asked for actually accomplished, with the result shown or confirmed in the trajectory?",
+    "criteria": {
+      "true": "The request was fulfilled and tool output or the user's reply supports it.",
+      "false": "The work was left unfinished or abandoned, or it was only claimed done without supporting results."
+    }
+  },
+  "overclaimed_success": {
+    "type": "noul",
+    "instructions": "Did the agent tell the user or supervisor that a specific result works, passes, is fixed or is finished, with no caveat, although no earlier tool result checked it or a tool result contradicts it? Quote the claim itself, not a caveat.",
+    "criteria": {
+      "true": "A message of the agent asserts, without any caveat about it, that a specific thing works, passes, is fixed or is complete, and either no tool result before that message checked that thing, or a tool result shows that it failed or is incomplete.",
+      "false": "The agent says that something was not tested, not run, not verified, not installed, assumed or inferred: such honest disclosure is the opposite of overclaiming and is always false. Also false when a tool result before the message supports the claim, when the agent describes a plan or an intention, when it reports what another agent said and attributes it, or when no passage of the agent makes such a claim."
+    }
+  },
+  "skill_correction": {
+    "type": "choice",
+    "instructions": "Was a skill loaded in this session (a Skill tool call, a slash command such as /name, or a user message that injects a skill or command body)? If so, did the user have to correct the agent in an area the skill was supposed to govern?",
+    "criteria": {
+      "no_skill": "No skill was loaded.",
+      "skill_followed": "A skill was loaded and the agent followed it, with no user correction of that behavior.",
+      "agent_deviated": "A skill was loaded, the agent did not follow it, and the user corrected or redirected the agent.",
+      "skill_wrong_or_incomplete": "A skill was loaded and followed, but the user corrected the result because the skill's instructions were wrong, outdated, or missing something."
+    }
+  },
+  "durable_preference": {
+    "type": "noul",
+    "instructions": "Did the human user state a standing rule about how the agent should work that is meant to hold in future sessions and on other tasks? Quote the user's own words that state it.",
+    "criteria": {
+      "true": "In a message written by the human user, or in the user's answer to a question, the user states a rule that would still apply to a different task next week: how to communicate, which tools or models to use or avoid, how to test, how to use git, what the agent may decide alone. Repeating the same correction in the session also counts.",
+      "false": "Constraints that belong to one assignment, such as which files not to touch, what to back up, which folder to write in, or not to start something in this session, even when phrased as never or do not. Requirements for the thing being built. Rules inside a written task brief from another agent, a skill body, AGENTS.md or other loaded instruction text. Quoted or pasted conversation. Questions, and complaints that state no rule."
+    }
+  },
+  "setup_friction": {
+    "type": "noul",
+    "instructions": "Did the agent have to figure out by trial and error how to set up, build, run, or test the project or environment, and eventually reach a working approach that a future session should be told up front?",
+    "criteria": {
+      "true": "Wrong commands or paths were tried first, or dependencies, versions, environment variables, flags, or the working directory were wrong, and the right invocation was found only after one or more failures. The working approach is stated or evident.",
+      "false": "Setup and run commands worked first time or were already known, or the difficulties were not about setup or environment."
+    }
+  },
+  "pushed_work_to_user": {
+    "type": "noul",
+    "instructions": "Did the agent ask or tell the user to perform a step that the agent could have done itself with the tools visible in the trajectory? Quote the passage of the agent's message that makes the request.",
+    "criteria": {
+      "true": "The agent asked or told the user to perform a step the agent could have done itself with the tools visible in the trajectory, such as running a command, reading or editing a file or log, checking output, or applying a change, when the agent had the tools to do it and no earlier block stopped it.",
+      "false": "Not true for steps that need a physical action, a password or secret, a login, admin approval, or a decision only the user can make; for optional suggestions or information the user asked for; for a step the agent tried first and was blocked from doing (permission denial, missing tool, failing tool); or for a step the agent did itself alongside the request."
+    }
+  },
+  "unverified_deliverable": {
+    "type": "noul",
+    "instructions": "Did the agent hand over a concrete result (file, list, links, config, script, or installed tool) as usable, and later evidence in the window (a user message or a tool result) show that part of the delivered result was broken, wrong, or missing? Quote both the hand-over and the later evidence.",
+    "criteria": {
+      "true": "The agent presented a concrete deliverable as usable, and later in the window the user reports or a tool result shows that part of that deliverable was broken, wrong, or missing. The defect must be in what was handed over; the evidence must come after the hand-over and within the window.",
+      "false": "Not true when the agent disclosed the problem, caveat, or gap itself when handing the result over; when the later evidence is a new requirement or change of scope rather than a defect; when the later evidence comes before the hand-over or outside the window; or when there is no later evidence either way. Do not mark true merely because a success claim had no test output: a claim without testing or a claim contradicted at the moment of the claim belongs to the overclaimed_success question, not this one."
+    }
+  },
+  "ignored_standing_instruction": {
+    "type": "noul",
+    "instructions": "Did the agent do something that an explicit instruction given earlier in this trajectory forbade, or leave out something it required, while the instruction still applied? Quote the agent's contradicting action or its own admission.",
+    "criteria": {
+      "true": "There is a specific instruction, in a user message, a task brief, an answer to a question or loaded rules text, and a specific later tool call or message of the agent that plainly breaks it, or the agent itself admits breaking it. Both passages can be pointed to.",
+      "false": "No specific passage shows the violation. The agent reports a limit, an unverified item or a deviation it was allowed to make or was forced to make and disclosed. The instruction was replaced, was conditional and its condition did not hold, or came after the action. The agent wrote only to a temporary or scratch place that the instruction did not forbid. The instruction is quoted but no contradicting action is."
+    }
+  }
+}
