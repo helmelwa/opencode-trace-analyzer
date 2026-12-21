@@ -68,8 +68,10 @@ non-zero entries.
 - `totals`: fixture-wide aggregates, including token totals for `all`, `root` (parent null) and
   `child` (parent set) sessions.
 - `cache_loss_rule`: `cache.read < 0.5 * (prev.input + prev.cache.read + prev.cache.write)`
-  for consecutive assistant steps in the same session; the previous step resets to none after
-  a `compaction` message.
+  for consecutive judged assistant steps in the same session; a step with prompt
+  (input + cache.read + cache.write) = 0 is skipped (not a loss step, not in the judged
+  denominator, and not the previous step); the previous step resets to none after a
+  `compaction` message.
 - `cache_loss_steps`: each loss step with session, assistant message id, previous assistant
   message id, `cache_read` and `previous_prompt`.
 - `user_speech_must_appear`: flattened union of the per-session user speech strings.

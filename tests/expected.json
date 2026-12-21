@@ -455,7 +455,7 @@
     "truncated_tool_results_count": 1,
     "rate_limit_records": 1
   },
-  "cache_loss_rule": "cache.read < 0.5 * (prev.input + prev.cache.read + prev.cache.write) for consecutive assistant steps in the same session; the previous step resets to none after a compaction message.",
+  "cache_loss_rule": "cache.read < 0.5 * (prev.input + prev.cache.read + prev.cache.write) for consecutive judged assistant steps in the same session; a step with prompt (input + cache.read + cache.write) = 0 is skipped (not a loss step, not in the judged denominator, and not the previous step); the previous step resets to none after a compaction message.",
   "cache_loss_steps": [
     {
       "session": "ses_fix_cache_instruction",
