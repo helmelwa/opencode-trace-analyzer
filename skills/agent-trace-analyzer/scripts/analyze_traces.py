@@ -5,11 +5,13 @@ Sources (--source):
   claude-code  ~/.claude/projects/**/*.jsonl      converted to Anthropic Messages
   codex        ~/.codex/sessions/**/rollout-*.jsonl   passed through as OpenAI Responses items
                (current Codex format only: message, custom_tool_call(_output), reasoning)
+  opencode     opencode.db (read-only SQLite, --db PATH) via opencode_source.py
 
 Each adapter produces `state` in a format raven-1 reads natively, plus a locator per
-item (transcript line, timestamp). Secrets are redacted, raven-1 is asked typed
-questions via OpenRouter's Decisions API, and every piece of evidence is resolved back
-to a transcript line + timestamp.
+item (transcript line, timestamp). State is scrubbed deterministically by scrub.py before
+fingerprinting and upload, and every request body is re-checked before it is sent; raven-1
+is asked typed questions via OpenRouter's Decisions API, and every piece of evidence is
+resolved back to a transcript line + timestamp.
 
 Python 3.8+ standard library only.
 
@@ -21,11 +23,13 @@ Python 3.8+ standard library only.
 Answers already in --out are reused, so a rerun only uploads what is new or changed.
 
 WARNING: this uploads transcripts (prompts, file contents, tool output) to
-OpenRouter and LangChain's raven-1 service. Confirmation is required unless --yes.
+OpenRouter and LangChain's raven-1 service after scrubbing. Confirmation is
+required unless --yes.
 """
 import argparse
 import collections
 import concurrent.futures as cf
+import datetime
 import hashlib
 import json
 import os
@@ -37,6 +41,10 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+import opencode_cli
+import opencode_source
+import scrub
+
 if sys.version_info < (3, 8):
     sys.exit("Python 3.8+ required")
 
@@ -44,46 +52,6 @@ URL = "https://openrouter.ai/api/v1/decisions"
 MODEL = "langchain/raven-1"
 MAX_BYTES = 38 * 1024 * 1024  # API request limit is 40 MB
 EXAMPLES = Path(__file__).resolve().parent.parent / "questions" / "examples.json"
-
-SECRET_PATTERNS = [
-    r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----",
-    r"sk-or-v1-[A-Za-z0-9]{20,}",
-    r"sk-ant-[A-Za-z0-9_\-]{20,}",
-    r"sk-[A-Za-z0-9]{32,}",
-    r"lsv2_[A-Za-z0-9_]{20,}",
-    r"gh[pousr]_[A-Za-z0-9]{30,}",
-    r"github_pat_[A-Za-z0-9_]{30,}",
-    r"AKIA[0-9A-Z]{16}",
-    r"xox[abprs]-[A-Za-z0-9\-]{10,}",
-    r"AIza[0-9A-Za-z_\-]{35}",
-    r"Bearer\s+[A-Za-z0-9._\-]{20,}",
-    r"eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}",  # bare JWT
-]
-SECRET_RE = re.compile("|".join(SECRET_PATTERNS), re.S)
-ASSIGN_RE = re.compile(r"(?i)\b([A-Z0-9_]*(?:api[_-]?key|secret|token|passw(?:or)?d)[A-Z0-9_]*)(\s*[=:]\s*)(['\"]?)[^\s'\",]{8,}")
-
-
-# The lookbehinds only let a match start at the beginning of a run, which keeps long blobs cheap.
-URL_PASSWORD_RE = re.compile(r"(?i)(?<![a-z0-9+.\-])([a-z][a-z0-9+.\-]*://[^\s:/@'\"]*:)[^\s/@'\"]+@")
-EMAIL_RE = re.compile(r"(?<![A-Za-z0-9._%+\-])(?!git@)[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.(?!(?:png|jpe?g|gif|svg)\b)[A-Za-z]{2,}\b")
-
-
-def redact_str(s):
-    s = SECRET_RE.sub("[REDACTED]", s)
-    s = URL_PASSWORD_RE.sub(lambda m: m.group(1) + "[REDACTED]@", s)
-    s = EMAIL_RE.sub("[EMAIL]", s)
-    return ASSIGN_RE.sub(lambda m: m.group(1) + m.group(2) + m.group(3) + "[REDACTED]", s)
-
-
-def redact(o):
-    if isinstance(o, str):
-        return redact_str(o)
-    if isinstance(o, list):
-        return [redact(x) for x in o]
-    if isinstance(o, dict):
-        return {k: redact(v) for k, v in o.items()}
-    return o
-
 
 # ==========================================================================
 # Source adapters. load() returns None to skip, else
@@ -294,6 +262,7 @@ def load_codex(path, keep_thinking=True):
 SOURCES = {
     "claude-code": {"root": Path("~/.claude/projects").expanduser(), "glob": "*.jsonl", "load": load_claude_code},
     "codex": {"root": Path("~/.codex/sessions").expanduser(), "glob": "rollout-*.jsonl", "load": load_codex},
+    "opencode": {"root": Path(opencode_source.default_db_path()), "glob": None, "load": None},
 }
 
 
@@ -325,7 +294,8 @@ def _is_user_turn(item):
     if any(b.get("type") == "tool_result" for b in content):
         return False
     text = "".join(b.get("text", "") for b in content).lstrip()
-    return bool(text) and not text.startswith(("[Request interrupted", SKILL_LABEL, "<bash-stdout>"))
+    return bool(text) and not text.startswith(
+        ("[Request interrupted", SKILL_LABEL, "<bash-stdout>", opencode_source.MARKER_PREFIX))
 
 
 def split_turns(s, turns):
@@ -348,8 +318,11 @@ def label(r):
 # --------------------------------------------------------------------------
 # Resume: answers already in --out are reused, so nothing is uploaded twice
 # --------------------------------------------------------------------------
-def fingerprint(state, questions, no_evidence):
-    blob = json.dumps([MODEL, questions, state, no_evidence], sort_keys=True)
+def fingerprint(state, questions, no_evidence, markers=True):
+    blob = [MODEL, questions, state, no_evidence]
+    if not markers:
+        blob.append("no-markers")
+    blob = json.dumps(blob, sort_keys=True)
     return hashlib.sha256(blob.encode()).hexdigest()
 
 
@@ -433,12 +406,26 @@ def validate_questions(q):
 # --------------------------------------------------------------------------
 # OpenRouter call
 # --------------------------------------------------------------------------
-def call_raven(state, questions, key, retries=4):
-    body = json.dumps({"model": MODEL, "state": state, "questions": questions}).encode()
+class ScrubVerificationError(Exception):
+    """The final request body still matched the scrubber after scrubbing; nothing was sent."""
+
+    def __init__(self, findings):
+        self.findings = dict(findings)
+        super().__init__("scrub verification failed: " + ", ".join(
+            "%s=%d" % (name, count) for name, count in self.findings.items()))
+
+
+def call_raven(state, questions, key, retries=4, terms=()):
+    payload = json.dumps({"model": MODEL, "state": state, "questions": questions})
+    body = payload.encode()
+    findings = scrub.verify(payload, terms)
+    if findings:
+        raise ScrubVerificationError(findings)
     if len(body) > MAX_BYTES:
         raise ValueError("request too large (%.1f MB)" % (len(body) / 1e6))
+    auth = "Bearer " + key
     req = urllib.request.Request(
-        URL, data=body, headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"}
+        URL, data=body, headers={"Authorization": auth, "Content-Type": "application/json"}
     )
     for attempt in range(retries + 1):
         try:
@@ -473,7 +460,7 @@ def resolve_evidence(answers, state, meta):
     """Attach ev['where'] = [{message, role, block, line, timestamp, quote}] to each passage.
 
     `state` was sent as a list, so each source path starts with an item index and offsets
-    index into the (redacted) string we sent, which we still hold in `state`.
+    index into the (scrubbed) string we sent, which we still hold in `state`.
     """
     for ans in answers.values():
         for ev in ans.get("evidence") or []:
@@ -551,11 +538,17 @@ def rank(results, questions, rank_by=None):
     return sorted(results, key=key), qid
 
 
-def write_markdown(path, results, questions, n, rank_by=None, evidence=True):
+def write_markdown(path, results, questions, n, rank_by=None, evidence=True, scrub_info=None):
     results, qid_ranked = rank(results, questions, rank_by)
-    L = ["# Agent trace analysis", "", "Model: `%s` · %d sessions%s" % (
+    L = ["# Agent trace analysis", "", "Model: `%s` · %d sessions%s" %(
         MODEL, len({r["session"] for r in results}),
-        " · %d segments" % len(results) if any("segment" in r for r in results) else ""), ""]
+        " · %d segments" % len(results) if any("segment" in r for r in results) else "")]
+    if scrub_info:
+        L.append("Scrubber: `%s` · rules sha256 `%s` · private terms: %s (%d)" % (
+            scrub_info["scrubber_version"], scrub_info["scrub_rules_sha256"],
+            "loaded" if scrub_info["private_terms_loaded"] else "not loaded",
+            scrub_info["private_terms_count"]))
+    L.append("")
     nouls = [k for k, q in questions.items() if q["type"] == "noul"]
     if nouls:
         L += ["## Summary", "", "| question | above 0.5 | with a quote |", "|---|---|---|"]
@@ -616,7 +609,18 @@ def parse_since(s):
 
 
 # --------------------------------------------------------------------------
+def payload_findings(state, questions, terms):
+    payload = json.dumps({"model": MODEL, "state": state, "questions": questions})
+    return scrub.verify(payload, terms)
+
+
 def main():
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (AttributeError, OSError):
+                pass
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("paths", nargs="*", help="transcript files or directories (default: the source's own directory)")
     ap.add_argument("--source", choices=sorted(SOURCES), default="claude-code", help="which agent's transcripts (default claude-code)")
@@ -630,7 +634,6 @@ def main():
     ap.add_argument("--exclude", action="append", default=[], help="skip sessions whose id/filename contains this (repeatable)")
     ap.add_argument("--exclude-current", action="store_true", help="skip the newest transcript (the running session)")
     ap.add_argument("--no-thinking", action="store_true", help="do not send reasoning/thinking")
-    ap.add_argument("--no-redact", action="store_true", help="do not redact API keys/tokens before sending")
     ap.add_argument("--no-evidence", action="store_true", help="drop evidence passages from the output")
     ap.add_argument("--show", type=int, default=2, help="evidence passages to print per answer (default 2)")
     ap.add_argument("--concurrency", type=int, default=4)
@@ -641,34 +644,100 @@ def main():
     ap.add_argument("--report", help="also write a Markdown report to this path")
     ap.add_argument("--dry-run", action="store_true", help="convert and report sizes; send nothing")
     ap.add_argument("--yes", action="store_true", help="skip the upload confirmation")
+    ap.add_argument("--db", help="OpenCode database path (only for --source opencode)")
+    ap.add_argument("--roots-only", action="store_true", help="opencode: leave out child sessions")
+    ap.add_argument("--no-markers", action="store_true", help="opencode: omit harness/trajectory markers (A/B variant)")
+    ap.add_argument("--sample", type=int, help="opencode: take N randomly chosen session families (seed: --seed)")
+    ap.add_argument("--seed", type=int, default=opencode_cli.DEFAULT_SEED, help="sampling/dump seed (default 20261221)")
+    ap.add_argument("--exclude-file", help="opencode: file of session ids or prefixes to exclude, one per line")
+    ap.add_argument("--model-price", help="model price at run time, recorded in the run record")
+    ap.add_argument("--dump-dir", help="write scrubbed segments as JSON + txt there; uploads nothing")
     a = ap.parse_args()
 
     if a.list_examples:
         for k, v in load_examples().items():
             print("%-20s %-7s %s" % (k, v["type"], re.split(r"(?<=[.?]) ", v["instructions"])[0]))
         return
+    if a.source != "opencode":
+        if a.db:
+            sys.exit("--db only applies to --source opencode")
+        if a.roots_only or a.no_markers or a.sample is not None or a.exclude_file:
+            sys.exit("--roots-only, --no-markers, --sample and --exclude-file only apply to --source opencode")
+    elif a.paths:
+        sys.exit("--source opencode reads its database with --db PATH; positional paths are not accepted")
+    if a.sample is not None and a.sample < 1:
+        sys.exit("--sample must be at least 1")
+    if a.dump_dir and opencode_cli.is_inside_git(a.dump_dir):
+        sys.exit("refusing --dump-dir inside a git repository: %s" % a.dump_dir)
     src = SOURCES[a.source]
     questions = load_questions(a.questions)
     if a.turns is not None and a.turns < 1:
         sys.exit("--turns must be at least 1")
     if a.rank_by and questions.get(a.rank_by, {}).get("type") not in ("noul", "score"):
         sys.exit("--rank-by must name a yes/no or score question in --questions")
-    files = find_sessions(src, a.paths or [str(src["root"])], parse_since(a.since), a.exclude, a.exclude_current)
-    files.sort(key=lambda f: f.stat().st_mtime, reverse=True)
+    opencode_info = None
+    if a.source == "opencode":
+        current_id = os.environ.get("OPENCODE_SESSION_ID")
+        if a.exclude_current and not current_id:
+            sys.exit("--exclude-current needs OPENCODE_SESSION_ID for --source opencode")
+        try:
+            opencode_info = opencode_cli.discover(
+                a.db, parse_since(a.since), a.exclude, a.exclude_file,
+                bool(current_id) or a.exclude_current, a.roots_only, a.sample, a.seed)
+        except (OSError, ValueError) as e:
+            sys.exit(str(e))
+        files = []
+    else:
+        files = find_sessions(src, a.paths or [str(src["root"])], parse_since(a.since), a.exclude, a.exclude_current)
+        files.sort(key=lambda f: f.stat().st_mtime, reverse=True)
+
+    try:
+        terms = scrub.load_terms()
+    except OSError as e:
+        sys.exit(str(e))
+    scrub_info = {
+        "scrubber_version": scrub.VERSION,
+        "scrub_rules_sha256": scrub.rules_sha256(),
+        "private_terms_loaded": bool(terms.loaded),
+        "private_terms_count": len(terms),
+    }
 
     sessions, units, skipped = [], [], collections.Counter()
-    for f in files:
-        s = src["load"](f, keep_thinking=not a.no_thinking)
+    scrub_counts, left_out = collections.Counter(), collections.Counter()
+    items = [(sid, None) for sid in opencode_info["ids"]] if a.source == "opencode" else [(None, f) for f in files]
+    for sid, f in items:
+        if a.source == "opencode":
+            try:
+                s = opencode_source.load(opencode_info["db"], sid, keep_thinking=not a.no_thinking,
+                                         markers=not a.no_markers)
+            except (OSError, ValueError):
+                skipped["session failed to load"] += 1
+                continue
+            f = opencode_info["db"]
+        else:
+            s = src["load"](f, keep_thinking=not a.no_thinking)
         if s.get("skip"):
             skipped[s["skip"]] += 1
             continue
+        if s.get("left_out"):
+            left_out.update(s["left_out"])
         if len(s["state"]) < a.min_messages:
             skipped["shorter than %d messages" % a.min_messages] += 1
             continue
-        if not a.no_redact:
-            s["state"] = redact(s["state"])  # evidence offsets refer to this redacted text
+        s["state"], counts = scrub.scrub(s["state"], terms)  # evidence offsets refer to this scrubbed text
+        scrub_counts.update(counts)
         s["file"] = f
-        parts = split_turns(s, a.turns) if a.turns else [s]
+        if a.source == "opencode":
+            parts = opencode_cli.split_segments(s, a.turns, s.get("cuts", ()), _is_user_turn)
+            kept = []
+            for part in parts:
+                if len(part["state"]) < a.min_messages:
+                    skipped["segment shorter than %d messages" % a.min_messages] += 1
+                else:
+                    kept.append(part)
+            parts = kept
+        else:
+            parts = split_turns(s, a.turns) if a.turns else [s]
         for part in parts:
             part["size"] = len(json.dumps(part["state"]))
         big = [p for p in parts if p["size"] > MAX_BYTES]
@@ -686,8 +755,16 @@ def main():
     old = read_records(a.out)
     cache = {} if a.fresh else {r["fingerprint"]: r for r in old if "answers" in r and r.get("fingerprint")}
     for u in units:
-        u["fingerprint"] = fingerprint(u["state"], questions, a.no_evidence)
+        u["fingerprint"] = fingerprint(u["state"], questions, a.no_evidence, markers=not a.no_markers)
     upload = [u for u in units if u["fingerprint"] not in cache]
+
+    def unit_findings(u):
+        if "findings" not in u:
+            u["findings"] = payload_findings(u["state"], questions, terms)
+        return u["findings"]
+
+    oc_roots = oc_children = 0
+    blocked_units = []
 
     print("[%s] %d sessions, %d requests, %.1f MB to analyze · questions: %s" % (
         a.source, len(sessions), len(units), sum(u["size"] for u in units) / 1e6, ", ".join(questions)))
@@ -701,6 +778,92 @@ def main():
     queued = sum(s.get("queued", 0) for s in sessions)
     if queued:
         print("recovered %d messages the user sent while the agent was busy" % queued)
+    if a.source == "opencode":
+        oc_roots = sum(1 for s in sessions if not opencode_info["parent"].get(s["id"]))
+        oc_children = len(sessions) - oc_roots
+        blocked_units = [u for u in units if unit_findings(u)]
+        print("opencode sessions selected: %d root, %d child; analyzed: %d root, %d child" % (
+            opencode_info["selected_root"], opencode_info["selected_child"], oc_roots, oc_children))
+        print("opencode segments: %d; bytes to upload: %d; segments blocked by scrub verification: %d" % (
+            len(units), sum(u["size"] for u in upload), len(blocked_units)))
+        print("opencode left out: %s" % (
+            ", ".join("%d %s" % (n, k) for k, n in left_out.most_common()) or "none"))
+        print("scrubber replacements: %s" % (
+            ", ".join("%s=%d" % kv for kv in sorted(scrub_counts.items())) or "none"))
+        if opencode_info.get("current_excluded"):
+            print("opencode: running session family excluded (OPENCODE_SESSION_ID is set)")
+
+    def write_run_record(blocked, bytes_upload, results=None):
+        exclusions = dict(opencode_info["exclusions"])
+        for why, n in skipped.items():
+            if n:
+                exclusions[why] = exclusions.get(why, 0) + n
+        if blocked:
+            exclusions["blocked_segment"] = blocked
+        failed = sum(1 for r in results or [] if "error" in r)
+        if failed:
+            exclusions["failed_segment"] = failed
+        price = a.model_price
+        if price is not None:
+            try:
+                price = float(price)
+            except ValueError:
+                pass
+        record = {
+            "date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "source": "opencode",
+            "model": MODEL,
+            "model_price": price,
+            "upstream_commit": opencode_cli.UPSTREAM_COMMIT,
+            "repo_commit": opencode_cli.repo_commit(Path(__file__).resolve().parents[3]),
+            "opencode_version": opencode_cli.opencode_version(),
+            "question_files": opencode_cli.question_file_hashes(
+                a.questions, EXAMPLES, set(load_examples())),
+            "seed": a.seed,
+            "scope": {
+                "source": "opencode",
+                "db": opencode_info["db"],
+                "since": a.since,
+                "since_seconds": parse_since(a.since),
+                "limit": a.limit,
+                "min_messages": a.min_messages,
+                "turns": a.turns,
+                "roots_only": a.roots_only,
+                "markers": not a.no_markers,
+                "no_thinking": a.no_thinking,
+                "exclude_count": len(a.exclude),
+                "exclude_file": a.exclude_file,
+                "exclude_file_entries": opencode_info["exclude_file_entries"],
+                "exclude_current": bool(os.environ.get("OPENCODE_SESSION_ID")) or a.exclude_current,
+                "sample": a.sample,
+                "seed": a.seed,
+                "questions": sorted(questions),
+            },
+            "scrubber": {k: scrub_info[k] for k in scrub_info},
+            "counts": {
+                "sessions_selected": opencode_info["selected_sessions"],
+                "sessions_selected_root": opencode_info["selected_root"],
+                "sessions_selected_child": opencode_info["selected_child"],
+                "sessions": len(sessions),
+                "sessions_root": oc_roots,
+                "sessions_child": oc_children,
+                "families_total": opencode_info["families_total"],
+                "families_selected": opencode_info["families_selected"],
+                "segments": len(units),
+                "segments_to_upload": len(upload),
+                "segments_blocked": blocked,
+                "bytes_to_upload": bytes_upload,
+                "scrub_replacements": dict(sorted(scrub_counts.items())),
+                "left_out": dict(sorted(left_out.items())),
+            },
+            "exclusions": exclusions,
+        }
+        record.update(scrub_info)
+        path = a.out + ".run.json"
+        with open(path, "w", encoding="utf-8") as rf:
+            json.dump(record, rf, indent=2, sort_keys=True)
+        print("run record: %s" % path)
+
     projects = collections.defaultdict(list)
     for u in units:
         projects[u["project"]].append(u)
@@ -713,7 +876,16 @@ def main():
         print("  %-48s %5d items %8.1f KB%s" % (
             s["project"][-34:] + "/" + s["id"][:8], len(s["state"]), sum(u["size"] for u in us) / 1e3,
             "  %d segments" % len(us) if len(us) > 1 else ""))
+    if a.dump_dir:
+        written, dumped_blocked = opencode_cli.dump_segments(a.dump_dir, units, a.seed, unit_findings)
+        print("dump: %d segments written to %s (%d blocked by scrub verification, not written)" % (
+            written, a.dump_dir, dumped_blocked))
+        if a.source == "opencode":
+            write_run_record(dumped_blocked, sum(u["size"] for u in upload))
+        return
     if a.dry_run or not units:
+        if a.source == "opencode":
+            write_run_record(len(blocked_units), sum(u["size"] for u in upload))
         return
 
     key = os.environ.get("OPENROUTER_API_KEY")
@@ -727,12 +899,13 @@ def main():
     def work(u):
         base = {"source": a.source, "session": u["id"], "project": u["project"], "file": str(u["file"]),
                 "fingerprint": u["fingerprint"], "n_messages": len(u["state"])}
+        base.update(scrub_info)
         if "segment" in u:
             base.update(segment=u["segment"], segments=u["segments"])
         if u["fingerprint"] in cache:
             return dict(base, answers=cache[u["fingerprint"]]["answers"], cached=True)
         try:
-            ans = call_raven(u["state"], questions, key)["answers"]
+            ans = call_raven(u["state"], questions, key, terms=terms)["answers"]
             ans = resolve_evidence(ans, u["state"], u["meta"])
             for v in ans.values():
                 for ev in v.get("evidence") or []:
@@ -741,6 +914,8 @@ def main():
             if a.no_evidence:
                 ans = {k: {kk: vv for kk, vv in v.items() if kk != "evidence"} for k, v in ans.items()}
             return dict(base, answers=ans)
+        except ScrubVerificationError as e:
+            return dict(base, blocked=e.findings)
         except Exception as e:  # keep going on per-session failures
             return dict(base, error=str(e))
 
@@ -753,16 +928,24 @@ def main():
             if not r.get("cached"):
                 out.write(json.dumps(r) + "\n")
                 out.flush()
-            print("[%d/%d] %s/%s %s" % (i, len(units), r["project"][-24:], label(r),
-                                       "ERROR " + r["error"][:150] if "error" in r else "cached" if r.get("cached") else "ok"))
+            if "blocked" in r:
+                status = "BLOCKED (" + ", ".join("%s=%d" % kv for kv in r["blocked"].items()) + ")"
+            elif "error" in r:
+                status = "ERROR " + r["error"][:150]
+            else:
+                status = "cached" if r.get("cached") else "ok"
+            print("[%d/%d] %s/%s %s" % (i, len(units), r["project"][-24:], label(r), status))
             if "answers" in r:
                 show_answers(r, a.show, not a.no_evidence)
     write_records(a.out, old, results)
+    if a.source == "opencode":
+        write_run_record(sum(1 for r in results if "blocked" in r),
+                         sum(u["size"] for u in upload), results)
     ok = [r for r in results if "answers" in r]
     if ok:
         summarize(ok, questions, not a.no_evidence)
         if a.report:
-            write_markdown(a.report, ok, questions, a.show, a.rank_by, not a.no_evidence)
+            write_markdown(a.report, ok, questions, a.show, a.rank_by, not a.no_evidence, scrub_info)
             print("Markdown report: %s" % a.report)
     if len(ok) < len(results):
         print("%d requests failed; run the same command again to retry only those" % (len(results) - len(ok)))

@@ -1,0 +1,89 @@
+{
+  "version": "1.1.0",
+  "patterns": [
+    {
+      "name": "private_key_pem",
+      "regex": "-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\\s\\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|\\Z)"
+    },
+    {
+      "name": "url_password",
+      "regex": "(?i)(?<![a-z0-9+.\\-])([a-z][a-z0-9+.\\-]*://[^\\s:/@'\"]*:)[^\\s/@'\"]+@"
+    },
+    {
+      "name": "email",
+      "regex": "(?<![A-Za-z0-9._%+\\-])(?!git@)[A-Za-z0-9._%+\\-]+@[A-Za-z0-9.\\-]+\\.(?!(?:png|jpe?g|gif|svg)(?![A-Za-z0-9]))[A-Za-z]{2,}(?![A-Za-z0-9_])"
+    },
+    {
+      "name": "authorization_header",
+      "regex": "(?i)\\bAuthorization\\s*:\\s*[\"']?[A-Za-z][A-Za-z0-9._-]*[ \\t]+[A-Za-z0-9._~+/=-]{8,}"
+    },
+    {
+      "name": "cookie_header",
+      "regex": "(?i)\\b(?:Set-)?Cookie\\s*:\\s*[A-Za-z0-9!#$%&'*+.^_`|~\\-]+=[^\\r\\n]+"
+    },
+    {
+      "name": "bearer_token",
+      "regex": "(?i)Bearer\\s+[A-Za-z0-9._~+/=\\-]{20,}"
+    },
+    {
+      "name": "jwt",
+      "regex": "(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}"
+    },
+    {
+      "name": "openai_key",
+      "regex": "(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{16,}"
+    },
+    {
+      "name": "github_token",
+      "regex": "(?<![A-Za-z0-9_])gh[pousr]_[A-Za-z0-9]{20,}"
+    },
+    {
+      "name": "github_pat",
+      "regex": "(?<![A-Za-z0-9_])github_pat_[A-Za-z0-9_]{30,}"
+    },
+    {
+      "name": "aws_secret_key",
+      "regex": "(?i)\\baws[_-]?secret[_-]?(?:access[_-]?)?key\\b\\s*[:=]\\s*['\"]?[A-Za-z0-9/+=]{16,}"
+    },
+    {
+      "name": "aws_access_key_id",
+      "regex": "(?<![A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}"
+    },
+    {
+      "name": "google_api_key",
+      "regex": "(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{35,}"
+    },
+    {
+      "name": "slack_token",
+      "regex": "(?<![A-Za-z0-9_-])(?:xox[a-z]-[A-Za-z0-9-]{10,}|xapp-[A-Za-z0-9-]{10,})"
+    },
+    {
+      "name": "langsmith_key",
+      "regex": "(?<![A-Za-z0-9_])lsv2_[A-Za-z0-9_]{20,}"
+    },
+    {
+      "name": "tailscale_key",
+      "regex": "(?<![A-Za-z0-9_-])tskey-[A-Za-z0-9_-]{10,}"
+    },
+    {
+      "name": "huggingface_token",
+      "regex": "(?<![A-Za-z0-9_])hf_[A-Za-z0-9]{20,}"
+    },
+    {
+      "name": "npm_token",
+      "regex": "(?<![A-Za-z0-9_])npm_[A-Za-z0-9]{20,}"
+    },
+    {
+      "name": "gitlab_pat",
+      "regex": "(?<![A-Za-z0-9_-])glpat-[A-Za-z0-9_-]{20,}"
+    },
+    {
+      "name": "json_secret",
+      "regex": "(?i)(?<![A-Za-z0-9_-])\\\\*([\"'])([A-Za-z0-9_-]{0,32}(?:api[_-]?key|secret|token|passw(?:or)?d|credential|authorization|auth[_-]?header|cookie)[A-Za-z0-9_-]{0,32})\\\\*\\1\\s*:\\s*\\\\*\\1(?!\\[(?:REDACTED:[a-z0-9_]+|PRIVATE)\\])([^\\s\"'\\\\\\r\\n][^\"'\\\\\\r\\n]*)\\\\*\\1"
+    },
+    {
+      "name": "secret_assignment",
+      "regex": "(?i)\\b([A-Z0-9_]{0,32}(?:api[_-]?key|secret|token|passw(?:or)?d)[A-Z0-9_]{0,32})(\\s*[=:]\\s*)(['\"]?)(?!\\S*[()])([^\\s'\",()\\[\\]]{8,})\\3"
+    }
+  ]
+}

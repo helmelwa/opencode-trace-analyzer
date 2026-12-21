@@ -3,6 +3,8 @@
 Secret values are assembled from pieces at call time (fake_secrets() and
 extra_secrets() here) so no complete secret-shaped string appears in this file.
 """
+import base64
+import builtins
 import contextlib
 import hashlib
 import io
@@ -14,6 +16,8 @@ import sys
 import tempfile
 import time
 import unittest
+import urllib.parse
+from pathlib import Path
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -126,6 +130,8 @@ def _run_main(args, terms_path, urlopen):
     env = dict(os.environ)
     env["OPENROUTER_API_KEY"] = "fixture-not-a-real-key"
     env["TRACE_PRIVATE_TERMS"] = terms_path
+    env["HOME"] = os.path.dirname(terms_path)
+    env["USERPROFILE"] = os.path.dirname(terms_path)
     with mock.patch.object(sys, "argv", ["analyze_traces.py"] + args), \
             mock.patch.dict(os.environ, env, clear=True), \
             mock.patch.object(analyze_traces.urllib.request, "urlopen", urlopen), \
@@ -197,7 +203,7 @@ class ScrubSecretsTest(unittest.TestCase):
     def test_json_and_sensitive_dict_fields(self):
         b = _j("plain", "value-", "1234567890")
         # Low-entropy value that only the JSON key/value rule or sensitive-key rule catches.
-        self.assertEqual(scrub.scrub(_j('{"apiKey"', ': "', b, '"}'))[0], "[REDACTED:json_secret]")
+        self.assertEqual(scrub.scrub(_j('{"apiKey"', ': "', b, '"}'))[0], "{[REDACTED:json_secret]}")
         out, counts = scrub.scrub({"apiKey": b})
         self.assertEqual(out, {"apiKey": "[REDACTED:json_secret]"})
         self.assertEqual(counts, {"json_secret": 1})
@@ -230,17 +236,154 @@ class ScrubSecretsTest(unittest.TestCase):
         self.assertEqual(scrub.verify(json.dumps(obj)), {})
 
     def test_documented_over_redaction(self):
-        # Assigning a value to a secret-named variable is redacted even when the value is a
-        # dotted identifier: there is no reliable way to tell it from a token by shape.
-        out, counts = scrub.scrub("api_key = settings.API_KEY")
-        self.assertEqual(out, "[REDACTED:secret_assignment]")
-        self.assertEqual(counts, {"secret_assignment": 1})
-        # Any JSON key containing "token" is treated as a secret field.
-        out, counts = scrub.scrub(json.dumps({"token_type": "bearer"}))
-        self.assertEqual(out, '{"[REDACTED:json_secret]"}')
+        # Dotted/snake/camel code identifiers and token counters are kept readable now.
+        for text in ("api_key = settings.API_KEY", "token = get_token()", "token = self.token",
+                     "tokens_input: 12345678", "max_tokens: 12345678", '"token": 123'):
+            with self.subTest(text=text):
+                self.assertEqual(scrub.scrub(text), (text, {}))
+                self.assertEqual(scrub.verify(text), {})
+        # The JSON-style sensitive-key rule still redacts a plain value.
+        out, counts = scrub.scrub(json.dumps({_j("api", "Key"): _j("plain", "value", "123456")}))
+        self.assertEqual(out, "{[REDACTED:json_secret]}")
         self.assertEqual(scrub.verify(out), {})
-        # A call expression is left readable: this is the intended carve-out.
-        self.assertEqual(scrub.scrub("api_key = get_key()")[0], "api_key = get_key()")
+
+    def test_token_counters_and_code_expressions_stay_readable(self):
+        readable = [
+            "max_tokens: 12345678", "tokens_input: 12345678", "tokens: 12345678",
+            "token_count = 12345678", "token_end = 12345678", "token_type: bearer",
+            "est_tokens: 12345678", "total_tokens: 12345678", "maxoutputtokens: 12345678",
+            '"token": 123', '"max_tokens": 12345678', '"tokens_input": 12345678',
+            "token = get_token()", "token = getToken()", "token = self.token",
+            "token = settings.TOKEN", "token = os.environ[\"OPENAI_API_KEY\"]",
+            "token = request.headers.get(\"Authorization\")",
+            "secret = fixture_secret_name", "secret = redacted",
+            "api_key = settings.API_KEY", "password = os.environ[\"X\"]",
+            "token: json.load(f)", "tokens_input = sum(x)",
+        ]
+        for text in readable:
+            with self.subTest(text=text):
+                out, counts = scrub.scrub(text)
+                self.assertEqual(out, text)
+                self.assertEqual(counts, {})
+                self.assertEqual(scrub.verify(text), {})
+        objects = [
+            {"token": 123}, {"token": "123"}, {"max_tokens": "12345678"},
+            {"tokens_input": "12345678"}, {"token_type": "bearer"},
+            {"tokens": 12345678}, {"token_count": "99999999"},
+        ]
+        for obj in objects:
+            with self.subTest(obj=obj):
+                out, counts = scrub.scrub(obj)
+                self.assertEqual(out, obj)
+                self.assertEqual(counts, {})
+                self.assertEqual(scrub.verify(json.dumps(out)), {})
+
+    def test_real_secret_assignments_still_redacted(self):
+        pw = fake_secrets()["password_env"].split("=", 1)[1]
+        api_val = _j("abcdefgh", "12345678")
+        other = _j("Super", "Secret", "Value", "123!")
+        cases = [
+            "password=" + pw,
+            'password = "' + pw + '"',
+            "API_KEY=" + api_val,
+            "client_secret=" + other,
+            json.dumps({"client_secret": other}),
+        ]
+        for text in cases:
+            with self.subTest(text=text):
+                out, counts = scrub.scrub(text)
+                self.assertNotEqual(out, text)
+                self.assertTrue(counts)
+                self.assertEqual(scrub.verify(out), {})
+                for val in (pw, api_val, other):
+                    self.assertNotIn(val, out)
+
+    def test_username_in_any_users_or_home_path(self):
+        with tempfile.TemporaryDirectory() as base:
+            fake_home = os.path.join(base, "profile", "fixtureuser")
+            os.makedirs(fake_home)
+            with env_vars(HOME=fake_home, USERPROFILE=fake_home):
+                forms = [
+                    r"Users\fixtureuser\project",
+                    "users//fixtureuser/x",
+                    "USERS\\\\FIXTUREUSER\\x",
+                    r"D:\Users\fixtureuser2\file",
+                    "home/fixtureuser/.config",
+                    "HOME\\FixtureUser",
+                    "/home/fixtureuser/notes",
+                    "someusers/fixtureuser",
+                ]
+                for form in forms:
+                    with self.subTest(form=form):
+                        self.assertIn("home_path", scrub.verify(form))
+                        out, counts = scrub.scrub(form)
+                        self.assertNotIn("fixtureuser", out.lower())
+                        self.assertGreaterEqual(counts.get("home_path", 0), 1)
+                        self.assertEqual(scrub.verify(out), {})
+                        self.assertEqual(scrub.scrub(out)[0], out)
+                payload = json.dumps({"paths": forms})
+                self.assertIn("home_path", scrub.verify(payload))
+                out_obj, _ = scrub.scrub({"paths": forms})
+                self.assertEqual(scrub.verify(json.dumps(out_obj)), {})
+
+    def test_short_sk_gh_and_cyrillic_email(self):
+        cases = {
+            "sk_16": _j("sk", "-", "AbCdEfGh12345678"),
+            "sk_18": _j("sk", "-", "proj-", "AbCdEfGh12345"),
+            "gh_20": _j("gh", "p_", "AbCdEfGhIjKlMnOpQrSt"),
+            "gh_26": _j("gh", "p_", "abcdefghijklmnopqrstuvwxyz"),
+        }
+        for name, val in cases.items():
+            with self.subTest(case=name):
+                out, counts = scrub.scrub(val)
+                self.assertNotIn(val, out)
+                self.assertEqual(scrub.verify(out), {})
+                self.assertTrue(counts)
+        addr = _j("trace", "@", "gmail", ".", "com")
+        text = _j("почта ", addr, "пока")
+        out, counts = scrub.scrub(text)
+        self.assertEqual(out, "почта [REDACTED:email]пока")
+        self.assertNotIn(addr, out)
+        self.assertEqual(scrub.verify(text), {"email": 1})
+        self.assertEqual(scrub.verify(out), {})
+
+    def test_scrub_verify_fixpoint_on_json_escape_traps(self):
+        # A newline turned into \n in raw JSON used to create fake email matches
+        # ("n@domain") in the raw scan. Decoded-string verification must not see one.
+        trap_obj = {"text": "hello\n\n@example.com", "more": "plain"}
+        trap = json.dumps(trap_obj)
+        self.assertEqual(scrub.verify(trap), {})
+        self.assertEqual(scrub.scrub(trap_obj), (trap_obj, {}))
+        samples = [
+            "hello\n@example.com",
+            "password = ... \\n token = get_token()",
+            "{\"token_type\": \"bearer\"}",
+            "line with [PRIVATE] and [REDACTED:email] and [REDACTED:unresolved]",
+            json.dumps({"a": "x\ny", "email": "trace@example.invalid"}),
+            _j("text ", fake_secrets()["url_with_password"], "\nend"),
+            _j("cyrillic почта ", "user@gmail.com", "пока"),
+            "\u041f\u0440\u0438\u0432\u0435\u0442 \n\n@\u0442\u0435\u0441\u0442",
+        ]
+        terms = [_j("Priv", "ateTerm", "X")]
+        for x in samples:
+            with self.subTest(x=x[:20]):
+                out, _ = scrub.scrub(x, terms)
+                self.assertEqual(scrub.verify(json.dumps({"state": out}), terms), {})
+                obj = {"text": x, "list": [x, {"k": x}], "dict": {x: x},
+                       "apiKey": x, "password": x, "max_tokens": x}
+                out_obj, _ = scrub.scrub(obj, terms)
+                self.assertEqual(scrub.verify(json.dumps(out_obj), terms), {})
+                self.assertEqual(scrub.scrub(out_obj, terms)[0], out_obj)
+
+    def test_verify_structure_catches_unscrubbed_json_and_unresolved(self):
+        payload = json.dumps({"apiKey": _j("plain", "value", "123456")})
+        self.assertEqual(scrub.verify(payload), {"json_secret": 1})
+        self.assertEqual(scrub.verify(json.dumps({"text": "sk-..."})), {})
+        with mock.patch.object(scrub, "MAX_SCRUB_PASSES", 0):
+            out, counts = scrub.scrub("password=" + fake_secrets()["password_env"].split("=", 1)[1])
+        self.assertEqual(out, "[REDACTED:unresolved]")
+        self.assertEqual(counts.get("unresolved"), 1)
+        self.assertEqual(scrub.verify(json.dumps({"text": out})), {})
 
 
 class TermsAndHomeTest(unittest.TestCase):
@@ -253,9 +396,10 @@ class TermsAndHomeTest(unittest.TestCase):
             with open(terms_path, "w", encoding="utf-8") as f:
                 f.write("# comment line\n\n" + term1 + "\n" + short + "\n" + term2 + "\n")
             err = io.StringIO()
-            with env_vars(TRACE_PRIVATE_TERMS=terms_path), contextlib.redirect_stderr(err):
-                terms, loaded = scrub.load_terms()
-            self.assertTrue(loaded)
+            with env_vars(HOME=d, USERPROFILE=d, TRACE_PRIVATE_TERMS=terms_path), \
+                    contextlib.redirect_stderr(err):
+                terms = scrub.load_terms()
+            self.assertTrue(terms.loaded)
             self.assertEqual(terms, [term1, term2])
             lines = err.getvalue().splitlines()
             self.assertEqual(len(lines), 1)
@@ -285,8 +429,9 @@ class TermsAndHomeTest(unittest.TestCase):
             err = io.StringIO()
             with env_vars(HOME=d, USERPROFILE=d, TRACE_PRIVATE_TERMS=None), \
                     contextlib.redirect_stderr(err):
-                terms, loaded = scrub.load_terms()
-            self.assertEqual((terms, loaded), ([], False))
+                terms = scrub.load_terms()
+            self.assertEqual(terms, [])
+            self.assertFalse(terms.loaded)
             lines = err.getvalue().splitlines()
             self.assertEqual(len(lines), 1)
             self.assertIn("warning", lines[0].lower())
@@ -301,9 +446,9 @@ class TermsAndHomeTest(unittest.TestCase):
             err = io.StringIO()
             with env_vars(HOME=d, USERPROFILE=d, TRACE_PRIVATE_TERMS=None), \
                     contextlib.redirect_stderr(err):
-                terms, loaded = scrub.load_terms()
+                terms = scrub.load_terms()
             self.assertEqual(terms, [term])
-            self.assertTrue(loaded)
+            self.assertTrue(terms.loaded)
             self.assertEqual(err.getvalue(), "")
 
     def test_missing_env_terms_path_is_error(self):
@@ -338,7 +483,7 @@ class TermsAndHomeTest(unittest.TestCase):
             letter = drive[0]
             git_bash = "/" + letter.lower() + "/" + "/".join(parts)
             forms += [git_bash, "/mnt/" + letter.lower() + "/" + "/".join(parts),
-                      drive.lower() + ":/" + "/".join(parts)]
+                      drive.lower() + "/" + "/".join(parts)]
         for form in forms:
             with self.subTest(form=form):
                 text = "path " + form + " end"
@@ -357,8 +502,265 @@ class TermsAndHomeTest(unittest.TestCase):
         self.assertEqual(scrub.verify(json.dumps(out_obj)), {})
         self.assertEqual(scrub.scrub(out_obj), (out_obj, {}))
 
-        longer = "path " + home + "2 end"
-        self.assertEqual(scrub.scrub(longer)[0], longer)
+        # Suffixed names such as <user>2 also contain the username under Users: the
+        # username inside any users/home path is replaced to close that residue class.
+        suffixed = "path " + home + "2 end"
+        out, counts = scrub.scrub(suffixed)
+        self.assertNotIn(os.path.basename(home), out)
+        self.assertIn("home_path", counts)
+        self.assertEqual(scrub.verify(out), {})
+        self.assertEqual(scrub.verify(suffixed).get("home_path", 0), 1)
+
+
+@contextlib.contextmanager
+def clean_env(home, **extra):
+    env = {"HOME": home, "USERPROFILE": home}
+    env.update(extra)
+    with mock.patch.dict(os.environ, env, clear=True):
+        yield
+
+
+class KnownSecretsTest(unittest.TestCase):
+    def test_collects_from_env_files_and_skips_non_secrets(self):
+        with tempfile.TemporaryDirectory() as d:
+            home = os.path.join(d, "home")
+            cfg = os.path.join(home, ".config", "opencode")
+            os.makedirs(cfg)
+            terms_path = os.path.join(d, "terms.txt")
+            with open(terms_path, "w", encoding="utf-8") as f:
+                f.write("# no private terms\n")
+            service_val = _j("Fake", "Service", "Pass!", "91")
+            envfile_val = _j("EnvFile", "Secret", "!42")
+            quoted_val = _j("Quoted", "Token", "!43")
+            exported_val = _j("Exported", "Password", "!44")
+            auth_val = _j("Auth", "TokenVal", "!33")
+            mcp_val = _j("Mcp", "TokenVal", "!44")
+            creds_access = _j("Claude", "Access", "!55")
+            creds_refresh = _j("Claude", "Refresh", "!66")
+            pi_val = _j("Pi", "AgentKey", "!77")
+            env_val = _j("Env", "FakeSecret", "!88")
+            with open(os.path.join(cfg, "service.json"), "w", encoding="utf-8") as f:
+                json.dump({"password": service_val,
+                           "remote": {"route": ("fixture-route-" + "value-123")},
+                           "env": {"OPENCODE_CLAUDE_PATH": "C:\\fixture\\bin\\claude.exe"}}, f)
+            with open(os.path.join(cfg, "server.env"), "w", encoding="utf-8") as f:
+                f.write("# comment\n\nPYTHONUTF8=1\nNONMATCHING_VALUE=" + "ignored-env-value-123" + "\n")
+                f.write("OPENCODE_SERVER_PASSWORD=" + envfile_val + "\n")
+                f.write("QUOTED_SECRET_TOKEN=\"" + quoted_val + "\"\n")
+                f.write("export EXPORTED_PASSWORD=" + exported_val + "\n")
+            share = os.path.join(home, ".local", "share", "opencode")
+            os.makedirs(share)
+            with open(os.path.join(share, "auth.json"), "w", encoding="utf-8") as f:
+                json.dump({"provider": {"type": "oauth", "key": auth_val}}, f)
+            with open(os.path.join(share, "mcp-auth.json"), "w", encoding="utf-8") as f:
+                json.dump({"mcp": {"accessToken": mcp_val}}, f)
+            claude_dir = os.path.join(home, ".claude")
+            os.makedirs(claude_dir)
+            uuid_val = "00000000-0000-4000-8000-000000000000"
+            with open(os.path.join(claude_dir, ".credentials.json"), "w", encoding="utf-8") as f:
+                json.dump({"claudeAiOauth": {
+                    "accessToken": creds_access, "refreshToken": creds_refresh,
+                    "accountUuid": uuid_val, "expiresAt": 1900000000}}, f)
+            pi_dir = os.path.join(home, ".pi", "agent")
+            os.makedirs(pi_dir)
+            with open(os.path.join(pi_dir, "auth.json"), "w", encoding="utf-8") as f:
+                json.dump({"minimax": {"type": "api", "key": pi_val}}, f)
+
+            expected = {service_val, envfile_val, quoted_val, exported_val, auth_val, mcp_val,
+                        creds_access, creds_refresh, pi_val, env_val}
+            err = io.StringIO()
+            with clean_env(home, TRACE_PRIVATE_TERMS=terms_path,
+                           MY_TEST_API_KEY=env_val,
+                           NONMATCHING_ENV_NAME="ignored-env-var-value-123"):
+                with contextlib.redirect_stderr(err):
+                    terms = scrub.load_terms()
+            self.assertEqual(err.getvalue(), "")
+            self.assertTrue(terms.loaded)
+            self.assertEqual(list(terms), [])
+            self.assertEqual(terms.known_secret_count, len(expected))
+            self.assertEqual(set(terms._known_secrets), expected)
+            self.assertNotIn("fixture-route-value-123", terms._known_secrets)
+            self.assertNotIn(uuid_val, terms._known_secrets)
+            self.assertNotIn("ignored-env-value-123", terms._known_secrets)
+            self.assertNotIn("ignored-env-var-value-123", terms._known_secrets)
+            rendered = repr(terms) + str(terms)
+            for val in expected:
+                self.assertNotIn(val, rendered)
+                self.assertNotIn(val, list(terms))
+            text = " ".join(sorted(expected))
+            out, counts = scrub.scrub(text, terms)
+            self.assertEqual(counts.get("known_secret"), len(expected))
+            for val in expected:
+                self.assertNotIn(val, out)
+            self.assertEqual(scrub.verify(out, terms), {})
+            self.assertGreaterEqual(scrub.verify(text, terms).get("known_secret", 0), len(expected))
+
+    def test_missing_files_silent_and_filtered_values(self):
+        with tempfile.TemporaryDirectory() as d:
+            home = os.path.join(d, "home")
+            os.makedirs(home)
+            terms_path = os.path.join(d, "terms.txt")
+            with open(terms_path, "w", encoding="utf-8") as f:
+                f.write("# no private terms\n")
+            good1 = _j("Good", "Fake", "Secret", "!9")
+            good2 = _j("Good", "Fake", "Token", "!8")
+            skipped = {
+                "TEST_KEY_SHORT": "abc",
+                "TEST_KEY_PATH": "C:\\fixture\\dir\\file.txt",
+                "TEST_KEY_PATH2": "relative/fixture/file.txt",
+                "TEST_KEY_URL": "https://example.com/x",
+                "TEST_KEY_BOOL": "true",
+                "TEST_KEY_NUM": "1234567",
+                "TEST_KEY_FLOAT": "12345.67",
+                "TEST_KEY_WORD": "placeholder",
+                "TEST_KEY_WORD2": "changeme",
+                "TEST_KEY_WORD3": "password",
+            }
+            env = dict(skipped)
+            env["TEST_KEY_GOOD1"] = good1
+            env["TEST_TOKEN_GOOD2"] = good2
+            err = io.StringIO()
+            with clean_env(home, TRACE_PRIVATE_TERMS=terms_path, **env):
+                with contextlib.redirect_stderr(err):
+                    terms = scrub.load_terms()
+            self.assertEqual(err.getvalue(), "")
+            self.assertEqual(terms.known_secret_count, 2)
+            self.assertEqual(set(terms._known_secrets), {good1, good2})
+            for name, val in skipped.items():
+                self.assertNotIn(val, terms._known_secrets, name)
+                out, counts = scrub.scrub(val, terms)
+                self.assertEqual(out, val, name)
+                self.assertNotIn("known_secret", counts, name)
+                self.assertEqual(scrub.verify(val, terms), {}, name)
+
+    def test_known_secret_forms_and_known_first_ordering(self):
+        with tempfile.TemporaryDirectory() as d:
+            home = os.path.join(d, "home")
+            cfg = os.path.join(home, ".config", "opencode")
+            os.makedirs(cfg)
+            terms_path = os.path.join(d, "terms.txt")
+            with open(terms_path, "w", encoding="utf-8") as f:
+                f.write("")
+            raw = _j("Fake", "Secret", "\"Q\\W9!")
+            slash_secret = _j("wJalrXUtn", "FEMI/K7MDEN", "G/bPxRfiCYEXAMPLEKEY")
+            sk_known = _j("sk", "-", "Known", "AbCdEfGhIjKlMnOpQrStUvWx")
+            with open(os.path.join(cfg, "service.json"), "w", encoding="utf-8") as f:
+                json.dump({"password": raw}, f)
+            with clean_env(home, TRACE_PRIVATE_TERMS=terms_path,
+                           FAKE_OPENAI_API_KEY=sk_known, FAKE_SLASH_SECRET=slash_secret):
+                terms = scrub.load_terms()
+            self.assertEqual(set(terms._known_secrets), {raw, slash_secret, sk_known})
+            q = urllib.parse.quote(raw, safe="")
+            qp = urllib.parse.quote_plus(raw)
+            q_low = re.sub(r"%[0-9A-F]{2}", lambda m: m.group(0).lower(), q)
+            b64 = base64.b64encode(raw.encode("utf-8")).decode("ascii")
+            b64u = base64.urlsafe_b64encode(raw.encode("utf-8")).decode("ascii")
+            e1 = json.dumps(raw)[1:-1]
+            forms = {raw, e1, json.dumps(e1)[1:-1], json.dumps(raw, ensure_ascii=False)[1:-1],
+                     q, qp, q_low, b64, b64.rstrip("="), b64u, b64u.rstrip("=")}
+            for form in forms:
+                if not form:
+                    continue
+                with self.subTest(form_len=len(form)):
+                    text = "pre " + form + " post"
+                    out, counts = scrub.scrub(text, terms)
+                    self.assertEqual(out, "pre [REDACTED:known_secret] post")
+                    self.assertEqual(counts, {"known_secret": 1})
+                    self.assertNotIn(form, out)
+                    self.assertEqual(scrub.verify(out, terms), {})
+                    self.assertIn("known_secret", scrub.verify(text, terms))
+            # JSON-escaped on serialization and inside a doubly encoded JSON string.
+            payload = json.dumps({"field": raw})
+            out, _ = scrub.scrub(payload, terms)
+            self.assertEqual(out, '{"field": "[REDACTED:known_secret]"}')
+            self.assertEqual(scrub.verify(out, terms), {})
+            self.assertIn("known_secret", scrub.verify(payload, terms))
+            nested = json.dumps({"field": json.dumps({"inner": raw})})
+            out_n, _ = scrub.scrub(nested, terms)
+            self.assertEqual(scrub.verify(out_n, terms), {})
+            self.assertNotIn(e1, out_n)
+            # Known secrets run before a pattern can cut the value in half.
+            out, counts = scrub.scrub("key " + sk_known, terms)
+            self.assertEqual(out, "key [REDACTED:known_secret]")
+            self.assertEqual(counts, {"known_secret": 1})
+            self.assertEqual(scrub.verify(out, terms), {})
+            out_slash, _ = scrub.scrub("value " + slash_secret, terms)
+            self.assertEqual(out_slash, "value [REDACTED:known_secret]")
+            # Dict keys and values use the same matching path.
+            out_obj, _ = scrub.scrub({raw: "keep", "field": raw}, terms)
+            self.assertEqual(scrub.verify(json.dumps(out_obj), terms), {})
+            self.assertEqual(scrub.scrub(out_obj, terms)[0], out_obj)
+
+    def test_unreadable_and_malformed_files_warn_with_name_only(self):
+        with tempfile.TemporaryDirectory() as d:
+            home = os.path.join(d, "home")
+            cfg = os.path.join(home, ".config", "opencode")
+            os.makedirs(cfg)
+            terms_path = os.path.join(d, "terms.txt")
+            with open(terms_path, "w", encoding="utf-8") as f:
+                f.write("")
+            service_path = os.path.join(cfg, "service.json")
+            secret_val = _j("Unread", "Able", "Secret", "!5")
+            with open(service_path, "w", encoding="utf-8") as f:
+                json.dump({"password": secret_val}, f)
+            real_open = builtins.open
+
+            def fake_open(file, *a, **k):
+                if os.path.abspath(str(file)) == os.path.abspath(service_path):
+                    raise PermissionError("denied")
+                return real_open(file, *a, **k)
+
+            err = io.StringIO()
+            with clean_env(home, TRACE_PRIVATE_TERMS=terms_path):
+                with mock.patch("builtins.open", side_effect=fake_open), \
+                        contextlib.redirect_stderr(err):
+                    terms = scrub.load_terms()
+            lines = err.getvalue().splitlines()
+            self.assertEqual(len(lines), 1)
+            self.assertIn("service.json", lines[0])
+            self.assertNotIn(secret_val, err.getvalue())
+            self.assertEqual(terms.known_secret_count, 0)
+
+            with open(service_path, "w", encoding="utf-8") as f:
+                f.write("{not valid json " + secret_val)
+            err2 = io.StringIO()
+            with clean_env(home, TRACE_PRIVATE_TERMS=terms_path):
+                with contextlib.redirect_stderr(err2):
+                    terms2 = scrub.load_terms()
+            lines2 = err2.getvalue().splitlines()
+            self.assertEqual(len(lines2), 1)
+            self.assertIn("service.json", lines2[0])
+            self.assertNotIn(secret_val, err2.getvalue())
+            self.assertNotIn("not valid json", err2.getvalue())
+            self.assertEqual(terms2.known_secret_count, 0)
+
+    def test_known_secret_fails_closed_and_never_printed(self):
+        with tempfile.TemporaryDirectory() as d:
+            home = os.path.join(d, "home")
+            cfg = os.path.join(home, ".config", "opencode")
+            os.makedirs(cfg)
+            terms_path = os.path.join(d, "terms.txt")
+            with open(terms_path, "w", encoding="utf-8") as f:
+                f.write("")
+            value = _j("Fake", "Known", "Word!", "42")
+            with open(os.path.join(cfg, "service.json"), "w", encoding="utf-8") as f:
+                json.dump({"password": value}, f)
+            with clean_env(home, TRACE_PRIVATE_TERMS=terms_path):
+                terms = scrub.load_terms()
+            self.assertNotIn(value, repr(terms))
+            self.assertNotIn(value, str(terms))
+            state = [{"role": "user", "content": [{"type": "text", "text": "value " + value}]}]
+            payload = json.dumps({"model": analyze_traces.MODEL, "state": state, "questions": {}})
+            self.assertEqual(scrub.verify(payload, terms).get("known_secret"), 1)
+            with mock.patch.object(analyze_traces.urllib.request, "urlopen",
+                                   side_effect=AssertionError("network called")) as u:
+                with self.assertRaises(analyze_traces.ScrubVerificationError) as cm:
+                    analyze_traces.call_raven(state, {"q": {"type": "noul", "instructions": "x"}},
+                                              "test-key", terms=terms)
+            self.assertFalse(u.called)
+            self.assertEqual(cm.exception.findings.get("known_secret"), 1)
+            self.assertNotIn(value, str(cm.exception))
+            self.assertNotIn(value, repr(cm.exception.findings))
 
 
 class DeterminismAndSafetyTest(unittest.TestCase):
@@ -376,10 +778,10 @@ class DeterminismAndSafetyTest(unittest.TestCase):
         secs = all_secrets()
         obj = {
             "text": " ".join(secs.values()) + " at " + home + " term " + terms[0],
-            "list": [secs["sk_proj"], {"apiKey": "plain-value-123456"}, "token = get_token()"],
+            "list": [secs["sk_proj"], {"apiKey": _j("plain", "-value-", "123456")}, "token = get_token()"],
             secs["github_ghp"]: "value",
             "Authorization": secs["bearer_header"],
-            "Cookie": "sid=abcdef1234567890",
+            "Cookie": _j("sid", "=abcdef1234567890"),
             "max_tokens": 4096,
         }
         a, ca = scrub.scrub(obj, terms)
@@ -515,7 +917,7 @@ class AnalyzeIntegrationTest(unittest.TestCase):
         self.assertEqual(rec["private_terms_count"], 1)
         self.assertEqual(rec["answers"], {})
         # The fingerprint was taken from the scrubbed state that was sent, not the raw transcript.
-        scrubbed_state = analyze_traces.load_claude_code(transcript)["state"]
+        scrubbed_state = analyze_traces.load_claude_code(Path(transcript))["state"]
         scrubbed_state, _ = scrub.scrub(scrubbed_state, [term])
         self.assertEqual(rec["fingerprint"], analyze_traces.fingerprint(
             scrubbed_state, analyze_traces.load_questions("perceived_error"), False))
@@ -572,7 +974,7 @@ class CommandLineCheckTest(unittest.TestCase):
             terms_path = os.path.join(d, "terms.txt")
             with open(terms_path, "w", encoding="utf-8") as f:
                 f.write(term + "\n")
-            env = {"TRACE_PRIVATE_TERMS": terms_path}
+            env = {"TRACE_PRIVATE_TERMS": terms_path, "HOME": d, "USERPROFILE": d}
             bad = os.path.join(d, "bad.txt")
             with open(bad, "w", encoding="utf-8") as f:
                 f.write("key " + sec + " and " + term + "\n")
