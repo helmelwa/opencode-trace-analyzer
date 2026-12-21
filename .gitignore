@@ -1,0 +1,17 @@
+# Result files contain quotes from private sessions. Never commit them.
+raven_results*.jsonl
+report*.md
+
+# Secrets
+.env
+.env.*
+*.pem
+*.key
+*.crt
+credentials.json
+
+# Misc
+.venv/
+node_modules/
+__pycache__/
+.DS_Store

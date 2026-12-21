@@ -1,0 +1,19 @@
+{
+  "name": "agent-trace-analyzer",
+  "displayName": "Agent Trace Analyzer",
+  "version": "0.1.1",
+  "license": "MIT",
+  "description": "Analyze local Claude Code and Codex session transcripts with LangChain's raven-1 trajectory model",
+  "author": {
+    "name": "Harrison Chase"
+  },
+  "keywords": [
+    "traces",
+    "evals",
+    "claude-code",
+    "codex",
+    "raven-1",
+    "observability"
+  ],
+  "skills": "./skills/"
+}

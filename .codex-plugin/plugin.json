@@ -1,0 +1,30 @@
+{
+  "name": "agent-trace-analyzer",
+  "version": "0.1.1",
+  "license": "MIT",
+  "description": "Analyze local Claude Code and Codex session transcripts with LangChain's raven-1 trajectory model",
+  "author": {
+    "name": "Harrison Chase"
+  },
+  "keywords": [
+    "traces",
+    "evals",
+    "claude-code",
+    "codex",
+    "raven-1",
+    "observability"
+  ],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Agent Trace Analyzer",
+    "shortDescription": "Ask questions about your coding-agent sessions",
+    "longDescription": "Runs LangChain's raven-1 trajectory model over your local Claude Code and Codex transcripts. You write the questions; it answers with quoted evidence and the transcript line each quote came from.",
+    "developerName": "Harrison Chase",
+    "category": "Developer Tools",
+    "defaultPrompt": [
+      "How did my recent coding-agent sessions go?",
+      "Find things I keep correcting my coding agent about.",
+      "Mine my sessions for preferences worth putting in my instructions file."
+    ]
+  }
+}

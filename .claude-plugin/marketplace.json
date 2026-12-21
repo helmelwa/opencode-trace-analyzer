@@ -1,0 +1,16 @@
+{
+  "name": "agent-trace-analyzer",
+  "owner": {
+    "name": "Harrison Chase"
+  },
+  "metadata": {
+    "description": "Analyze local Claude Code and Codex session transcripts with LangChain's raven-1 trajectory model"
+  },
+  "plugins": [
+    {
+      "name": "agent-trace-analyzer",
+      "source": "./",
+      "description": "Ask raven-1 your own questions about your coding-agent sessions and get quoted evidence with transcript line numbers"
+    }
+  ]
+}
