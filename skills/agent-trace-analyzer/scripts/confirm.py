@@ -33,6 +33,7 @@ import urllib.request
 from pathlib import Path
 
 import analyze_traces as at
+import opencode_cli
 import opencode_source
 import scrub
 
@@ -554,6 +555,9 @@ def main(argv=None):
     except OSError as e:
         sys.exit(str(e))
 
+    for flag, path in (("--out", a.out), ("--report", a.report)):
+        if opencode_cli.is_inside_git(path):
+            sys.exit("refusing %s inside a git repository (results quote private sessions): %s" % (flag, path))
     records = at.read_records(a.inp)
     if not records:
         sys.exit("no records in %s" % a.inp)

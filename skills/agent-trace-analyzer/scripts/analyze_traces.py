@@ -839,6 +839,9 @@ def main():
     marker_mode = "none" if a.no_markers or a.markers is None else a.markers
     if a.dump_dir and opencode_cli.is_inside_git(a.dump_dir):
         sys.exit("refusing --dump-dir inside a git repository: %s" % a.dump_dir)
+    for flag, path in (("--out", a.out), ("--report", a.report)):
+        if path and not a.dump_dir and opencode_cli.is_inside_git(path):
+            sys.exit("refusing %s inside a git repository (results quote private sessions): %s" % (flag, path))
     src = SOURCES[a.source]
     questions = load_questions(a.questions)
     if a.turns is not None and a.turns < 1:
