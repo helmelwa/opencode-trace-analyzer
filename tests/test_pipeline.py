@@ -39,7 +39,7 @@ class Base(unittest.TestCase):
         cls.tmp.cleanup()
 
     def setUp(self):
-        self.dir = tempfile.mkdtemp(prefix="pipeline_case_", dir=self.tmp.name)
+        self.dir = os.path.realpath(tempfile.mkdtemp(prefix="pipeline_case_", dir=self.tmp.name))
         self.out_dir = os.path.join(self.dir, "run")
         self._env = os.environ.get("OPENROUTER_API_KEY")
         os.environ["OPENROUTER_API_KEY"] = "dummy-key"
