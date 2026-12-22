@@ -11,8 +11,6 @@ jobs:
         python: ["3.8", "3.13"]
         exclude:
           - {os: ubuntu-latest, python: "3.8"}  # not provided for this image
-        include:
-          - {os: ubuntu-latest, python: "3.9"}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
