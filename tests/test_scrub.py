@@ -3,13 +3,16 @@
 Secret values are assembled from pieces at call time (fake_secrets() and
 extra_secrets() here) so no complete secret-shaped string appears in this file.
 """
+import ast
 import base64
 import builtins
 import contextlib
+import datetime
 import hashlib
 import io
 import json
 import os
+import random
 import re
 import subprocess
 import sys
@@ -17,6 +20,7 @@ import tempfile
 import time
 import unittest
 import urllib.parse
+from email.utils import format_datetime
 from pathlib import Path
 from unittest import mock
 
@@ -29,11 +33,104 @@ for _p in (SCRIPTS, HERE):
 
 import scrub  # noqa: E402
 import analyze_traces  # noqa: E402
+import opencode_source  # noqa: E402
+import make_fixture  # noqa: E402
 from make_fixture import fake_secrets  # noqa: E402
 
 
 def _j(*parts):
     return "".join(parts)
+
+
+_ORIG_RULES_SHA = scrub.rules_sha256
+
+
+def _hex64():
+    return _j("0123456789abcdef", "0123456789abcdef", "0123456789abcdef", "0123456789abcdef")
+
+
+def _privkey_value():
+    return _j("privkey:", _hex64())
+
+
+def _git_sha():
+    return _j("a1b2c3d4", "e5f60718", "9a0b1c2d", "3e4f5a6b", "7c8d9e0f")
+
+
+def _walk_strings(o, out):
+    if isinstance(o, str):
+        out.append(o)
+    elif isinstance(o, list):
+        for x in o:
+            _walk_strings(x, out)
+    elif isinstance(o, dict):
+        for k, v in o.items():
+            _walk_strings(k, out)
+            _walk_strings(v, out)
+    return out
+
+
+def _sample_rule_inputs():
+    b = _j("AbCdEfGh", "IjKlMnOp", "QrStUvWx", "Yz0123456789")
+    aws_secret = _j("wJalrXUtn", "FEMI/K7MDEN", "G/bPxRfiCYEXAMPLEKEY")
+    hexv, priv = _hex64(), _privkey_value()
+    out = []
+    for name, sec in all_secrets().items():
+        for ctx in contexts(sec).values():
+            out.append(ctx)
+    out += [
+        _j("Authorization", ": ", "Basic ", b),
+        _j("Authorization", ": ", "Token ", b),
+        _j("Cookie", ": ", "sessionid", "=", b),
+        _j("Set-Cookie", ": ", "sid", "=", b, "; Path=/; HttpOnly"),
+        _j("AWS_SECRET_ACCESS_KEY", "=", aws_secret),
+        _j("aws_secret_access_key = ", aws_secret),
+        _j("user", "@", "example", ".", "com"),
+        _j("key ", _j("sk", "-", "AbCdEfGh12345678")),
+        _j("key ", _j("gh", "p_", "AbCdEfGhIjKlMnOpQrSt")),
+        _j("password=", fake_secrets()["password_env"].split("=", 1)[1]),
+        _j('{"apiKey"', ': "', b, '"}'),
+        _j('{"apiKey": "', b, '"}'),
+        _j("token = get_token() and max_tokens: 12345678"),
+        priv,
+        _j("PrivateNodeKey = ", priv),
+        json.dumps({"PrivateNodeKey": priv}),
+        _j("private-key: ", hexv),
+        _j("nodeKey = ", hexv),
+        _j('{"nodeKey"', ': "', hexv, '"}'),
+        _j("sha256: ", hexv),
+        _j("secret_hash = ", hexv),
+        _j("x ", _privkey_value(), " y"),
+    ]
+    return out
+
+
+def _mutate_strings(rng, bases, count):
+    alphabet = "@:=._-/\\\"' 0123456789abcdefABCDEFghptsk\n\t"
+    out = []
+    bases = [s for s in bases if s]
+    for _ in range(count):
+        s = rng.choice(bases)[:1200]
+        for _ in range(rng.randint(1, 3)):
+            if not s:
+                s = rng.choice(alphabet)
+                continue
+            op = rng.randrange(5)
+            i = rng.randrange(len(s))
+            if op == 0:
+                s = s[:i] + s[i].swapcase() + s[i + 1:]
+            elif op == 1:
+                s = s[:i] + rng.choice(alphabet) + s[i:]
+            elif op == 2:
+                j = rng.randrange(i + 1, len(s) + 1)
+                s = s[:i] + s[i:j] + s[i:j] + s[j:]
+            elif op == 3 and len(s) > 1:
+                j = rng.randrange(i + 1, len(s) + 1)
+                s = s[:i] + s[j:]
+            else:
+                s = s[:i] + s[i:][:1].upper() + s[i + 1:]
+        out.append(s[:2000])
+    return out
 
 
 def extra_secrets():
@@ -347,21 +444,116 @@ class ScrubSecretsTest(unittest.TestCase):
         self.assertEqual(scrub.verify(text), {"email": 1})
         self.assertEqual(scrub.verify(out), {})
 
+    def test_tailscale_private_key_fields_at_escape_depths(self):
+        hexv, priv = _hex64(), _privkey_value()
+        base = {"PrivateNodeKey": priv, "OldPrivateNodeKey": priv}
+        for depth in range(4):
+            text = json.dumps(base)
+            for _ in range(depth):
+                text = json.dumps(text)
+            with self.subTest(depth=depth):
+                self.assertTrue(scrub.verify(text))
+                out, counts = scrub.scrub(text)
+                self.assertGreaterEqual(counts.get("private_key_json", 0), 2)
+                self.assertNotIn(hexv, out)
+                self.assertNotIn("privkey:", out)
+                self.assertNotIn("PrivateNodeKey", out)
+                self.assertEqual(scrub.verify(out), {})
+                self.assertEqual(scrub.scrub(out)[0], out)
+                wrapped = json.dumps({"state": [{"text": text}]})
+                self.assertEqual(scrub.verify(scrub.scrub(wrapped)[0]), {})
+        for key in ("PrivateNodeKey", "OldPrivateNodeKey", "private_key", "privateKey",
+                    "PRIVATE-KEY", "private-node-key", "Private.Node.Key", "private node key"):
+            with self.subTest(key=key):
+                raw = json.dumps({key: priv})
+                out, counts = scrub.scrub(raw)
+                self.assertTrue(counts)
+                self.assertNotIn(hexv, out)
+                self.assertNotIn("privkey:", out)
+                self.assertEqual(scrub.verify(out), {})
+                obj = {key: priv}
+                out_o, counts_o = scrub.scrub(obj)
+                self.assertEqual(counts_o, {"private_key_json": 1})
+                self.assertEqual(scrub.verify(json.dumps(obj)), {"private_key_json": 1})
+                self.assertEqual(scrub.verify(json.dumps(out_o)), {})
+                if " " not in key:
+                    for assigned in (key + " = " + priv, key + ": " + priv):
+                        out_a, counts_a = scrub.scrub(assigned)
+                        self.assertTrue(counts_a)
+                        self.assertNotIn(hexv, out_a)
+                        self.assertEqual(scrub.verify(out_a), {})
+        for text in ("value " + priv + " end", "key " + priv):
+            with self.subTest(text="literal"):
+                out, counts = scrub.scrub(text)
+                self.assertEqual(counts, {"privkey_hex": 1})
+                self.assertNotIn(hexv, out)
+                self.assertEqual(scrub.verify(out), {})
+                self.assertEqual(scrub.verify(text), {"privkey_hex": 1})
+
+    def test_hex_secret_rules_and_hash_shas_stay_readable(self):
+        hexv, sha40 = _hex64(), _git_sha()
+        for key in ("nodeKey", "api_key", "token", "secret", "password",
+                    "clientKey", "session_token"):
+            for depth in range(4):
+                raw = json.dumps({key: hexv})
+                for _ in range(depth):
+                    raw = json.dumps(raw)
+                with self.subTest(key=key, depth=depth):
+                    self.assertTrue(scrub.verify(raw))
+                    out, counts = scrub.scrub(raw)
+                    self.assertTrue(counts)
+                    self.assertNotIn(hexv, out)
+                    self.assertEqual(scrub.verify(out), {})
+            with self.subTest(key=key, kind="object"):
+                obj = {key: hexv}
+                self.assertTrue(scrub.verify(json.dumps(obj)))
+                out_o, counts_o = scrub.scrub(obj)
+                self.assertTrue(counts_o)
+                self.assertEqual(scrub.verify(json.dumps(out_o)), {})
+            for assigned in (key + " = " + hexv, key + ": " + hexv.upper()):
+                with self.subTest(key=key, assigned=assigned[:12]):
+                    self.assertTrue(scrub.verify(assigned))
+                    out_a, counts_a = scrub.scrub(assigned)
+                    self.assertTrue(counts_a)
+                    self.assertNotIn(hexv, out_a)
+                    self.assertEqual(scrub.verify(out_a), {})
+        readable = [
+            ("sha256", hexv), ("hash", hexv), ("commit", sha40), ("digest", hexv),
+            ("secret_hash", hexv), ("password_hash", hexv), ("token_hash", hexv),
+            ("commit_sha", sha40), ("max_tokens", hexv), ("tokens_input", hexv),
+            ("git_sha", sha40),
+        ]
+        for key, val in readable:
+            for text in (json.dumps({key: val}), key + " = " + val, key + ": " + val):
+                with self.subTest(key=key, text=text[:18]):
+                    self.assertEqual(scrub.scrub(text), (text, {}))
+                    self.assertEqual(scrub.verify(text), {})
+            obj = {key: val}
+            self.assertEqual(scrub.scrub(obj), (obj, {}))
+            self.assertEqual(scrub.verify(json.dumps(obj)), {})
+        for text in ("commit " + sha40, "checksum " + sha40, "digest " + sha40,
+                     "hash = " + hexv, "sha256 = " + hexv, "commit = " + sha40,
+                     "secret_hash = " + hexv, '"secret_hash" = ' + hexv,
+                     "max_tokens = " + "9" * 64, '"sha256" = ' + hexv):
+            with self.subTest(readable=text[:16]):
+                self.assertEqual(scrub.scrub(text), (text, {}))
+                self.assertEqual(scrub.verify(text), {})
+
     def test_scrub_verify_fixpoint_on_json_escape_traps(self):
         # A newline turned into \n in raw JSON used to create fake email matches
         # ("n@domain") in the raw scan. Decoded-string verification must not see one.
-        trap_obj = {"text": "hello\n\n@example.com", "more": "plain"}
+        trap_obj = {"text": _j("hello\n\n", "@", "example", ".", "com"), "more": "plain"}
         trap = json.dumps(trap_obj)
         self.assertEqual(scrub.verify(trap), {})
         self.assertEqual(scrub.scrub(trap_obj), (trap_obj, {}))
         samples = [
-            "hello\n@example.com",
+            _j("hello\n", "@", "example", ".", "com"),
             "password = ... \\n token = get_token()",
             "{\"token_type\": \"bearer\"}",
             "line with [PRIVATE] and [REDACTED:email] and [REDACTED:unresolved]",
-            json.dumps({"a": "x\ny", "email": "trace@example.invalid"}),
+            json.dumps({"a": "x\ny", "email": _j("trace", "@", "example", ".", "invalid")}),
             _j("text ", fake_secrets()["url_with_password"], "\nend"),
-            _j("cyrillic почта ", "user@gmail.com", "пока"),
+            _j("cyrillic почта ", _j("user", "@", "gmail", ".", "com"), "пока"),
             "\u041f\u0440\u0438\u0432\u0435\u0442 \n\n@\u0442\u0435\u0441\u0442",
         ]
         terms = [_j("Priv", "ateTerm", "X")]
@@ -763,6 +955,327 @@ class KnownSecretsTest(unittest.TestCase):
             self.assertNotIn(value, repr(cm.exception.findings))
 
 
+class PerformanceAndCacheTest(unittest.TestCase):
+    def test_prefilter_equivalence_on_fixture_tests_and_seeded_mutations(self):
+        corpus = []
+        with tempfile.TemporaryDirectory() as d:
+            f = make_fixture.Fixture()
+            f.build()
+            db = os.path.join(d, "fixture.db")
+            f.write(db, "parts")
+            for sid in opencode_source.list_sessions(db, None, [], False, True):
+                r = opencode_source.load(db, sid, markers="all")
+                _walk_strings(r["state"], corpus)
+        for py in sorted(Path(HERE).glob("*.py")):
+            tree = ast.parse(py.read_text(encoding="utf-8"), filename=str(py))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Constant) and isinstance(node.value, str) and 0 < len(node.value) <= 4000:
+                    corpus.append(node.value)
+        corpus.extend(_sample_rule_inputs())
+        term = _j("Fixt", "urePriv", "ateTerm")
+        home = os.path.abspath(os.path.expanduser("~"))
+        corpus.extend([
+            _j("at ", home, "/notes.txt"),
+            _j("Users/", os.path.basename(home), "/file"),
+            _j("before ", term.upper(), " after"),
+            _j("value ", fake_secrets()["openai_sk"], " end"),
+        ])
+        rng = random.Random(20261222)
+        corpus.extend(_mutate_strings(rng, corpus, 500))
+
+        terms = scrub.Terms()
+        terms.append(term)
+        sk = fake_secrets()["openai_sk"]
+        terms._known_secrets = (sk,)
+        terms._known_re = scrub._known_regex([sk])
+        terms._known_literals = scrub._known_literals([sk])
+        matchers = scrub._matchers(terms)
+        covered = set()
+        for s in corpus:
+            pre = scrub._find_spans(s, matchers, use_prefilter=True)
+            full = scrub._find_spans(s, matchers, use_prefilter=False)
+            self.assertEqual(pre, full, "prefilter mismatch on string length %d" % len(s))
+            for _a, _b, name, _r in pre:
+                covered.add(name)
+        expected = {name for name, _rx, lit in scrub._rules() if lit}
+        self.assertTrue(expected <= covered, "untested literal rules: %s" % sorted(expected - covered))
+
+    def test_persistent_cache_clean_only_keyed_hashes_and_corruption(self):
+        with tempfile.TemporaryDirectory() as d:
+            home = os.path.join(d, "home")
+            os.makedirs(home)
+            terms_path = os.path.join(d, "terms.txt")
+            with open(terms_path, "w", encoding="utf-8") as f:
+                f.write("")
+            private_term = _j("Priv", "ateTerm", "Cache")
+            known_value = _j("Fake", "Known", "Secret", "!91")
+            clean_text = _j("ordinary clean note ", "with words")
+            with clean_env(home, TRACE_PRIVATE_TERMS=terms_path, CACHE_TEST_KEY=known_value):
+                terms = scrub.load_terms()
+                terms.append(private_term)
+                scrub.clear_memory_caches()
+                with mock.patch.object(scrub.os, "chmod", wraps=os.chmod) as chmod:
+                    out, counts = scrub.scrub(clean_text, terms)
+                self.assertEqual((out, counts), (clean_text, {}))
+                self.assertTrue(any(call.args[1] == 0o600 for call in chmod.call_args_list))
+                cache_dir = scrub._cache_dir()
+                salt_path = os.path.join(cache_dir, scrub.CACHE_SALT_NAME)
+                cache_file = os.path.join(cache_dir, scrub.CACHE_CLEAN_NAME)
+                with open(salt_path, encoding="ascii") as f:
+                    salt = f.read().strip()
+                self.assertRegex(salt, r"^[0-9a-f]{64}$")
+                if os.name != "nt":
+                    self.assertEqual(os.stat(salt_path).st_mode & 0o777, 0o600)
+                with open(cache_file, "rb") as f:
+                    data = f.read()
+                lines = data.splitlines()
+                self.assertTrue(lines)
+                for line in lines:
+                    self.assertRegex(line.decode("ascii"), r"^[0-9a-f]{64}$")
+                for needle in (clean_text, private_term, known_value, "ordinary", "Fake"):
+                    self.assertNotIn(needle.encode("utf-8"), data)
+
+                # A clean leaf cached on disk is skipped without scanning in a fresh memo state.
+                scrub._CACHE_STATE.update(dir=None, key=None, clean=set(), pending=set())
+                scrub.clear_memory_caches()
+                with mock.patch.object(scrub, "_find_spans",
+                                       side_effect=AssertionError("clean cache miss")):
+                    self.assertEqual(scrub.scrub(clean_text, terms), (clean_text, {}))
+
+                # A leaf with any match is never cached and is processed in full again.
+                sk_like = _j("sk", "-", "AbCdEfGhIjKlMnOpQrSt")
+                dirty = _j("token = ", sk_like)
+                scrub.clear_memory_caches()
+                out_d, counts_d = scrub.scrub(dirty, terms)
+                self.assertNotEqual(out_d, dirty)
+                self.assertTrue(counts_d)
+                with open(cache_file, "rb") as f:
+                    self.assertEqual(f.read(), data)
+                scrub.clear_memory_caches()
+                out_d2, counts_d2 = scrub.scrub(dirty, terms)
+                self.assertTrue(counts_d2)
+                self.assertNotIn(sk_like, out_d2)
+
+                # A corrupt cache is ignored: the leaf is processed again and still matches.
+                scrub.clear_memory_caches()
+                with mock.patch.object(scrub, "_find_spans", wraps=scrub._find_spans) as spy:
+                    scrub.scrub(dirty, terms)
+                self.assertGreaterEqual(spy.call_count, 1)
+                with open(cache_file, "wb") as f:
+                    f.write(b"garbage\x00\xff\nnot-a-digest\n")
+                scrub._CACHE_STATE["dir"] = None
+                scrub.clear_memory_caches()
+                with mock.patch.object(scrub, "_find_spans", wraps=scrub._find_spans) as spy:
+                    self.assertEqual(scrub.scrub(clean_text, terms), (clean_text, {}))
+                self.assertGreaterEqual(spy.call_count, 1)
+                # Corrupt salt is also tolerated: a fresh salt is created and the cache ignored.
+                with open(salt_path, "wb") as f:
+                    f.write(b"not-a-salt")
+                scrub._CACHE_STATE["dir"] = None
+                scrub.clear_memory_caches()
+                with mock.patch.object(scrub, "_find_spans", wraps=scrub._find_spans) as spy:
+                    out_c, counts_c = scrub.scrub(clean_text, terms)
+                self.assertEqual((out_c, counts_c), (clean_text, {}))
+                self.assertGreaterEqual(spy.call_count, 1)
+                with open(salt_path, encoding="ascii") as f:
+                    self.assertRegex(f.read().strip(), r"^[0-9a-f]{64}$")
+
+    def test_persistent_cache_key_covers_rules_version_terms_and_secrets(self):
+        with tempfile.TemporaryDirectory() as d:
+            home = os.path.join(d, "home")
+            os.makedirs(home)
+            terms_path = os.path.join(d, "terms.txt")
+            with open(terms_path, "w", encoding="utf-8") as f:
+                f.write("")
+            clean_text = _j("cache key probe ", "plain words")
+            extra_term = _j("Extra", "Term", "Probe")
+            extra_secret = _j("Known", "Secret", "Probe", "!99")
+            with clean_env(home, TRACE_PRIVATE_TERMS=terms_path):
+                terms = scrub.load_terms()
+                scrub._CACHE_STATE.update(dir=None, key=None, clean=set(), pending=set())
+                scrub.clear_memory_caches()
+                self.assertEqual(scrub.scrub(clean_text, terms), (clean_text, {}))
+                scratch = {"s": clean_text}
+                def reset():
+                    scrub._CACHE_STATE.update(dir=None, key=None, clean=set(), pending=set())
+                    scrub.clear_memory_caches()
+                orig_version = scrub.VERSION
+                orig_known = terms._known_secrets
+                # Probe that does mutate state between checks.
+                for mutate, restore in (
+                        (lambda: terms.append(extra_term), lambda: terms.pop()),
+                        (lambda: setattr(scrub, "VERSION", "0.0.0-probe"),
+                         lambda: setattr(scrub, "VERSION", orig_version)),
+                        (lambda: terms.__setattr__("_known_secrets", (extra_secret,)),
+                         lambda: terms.__setattr__("_known_secrets", orig_known)),
+                        (lambda: setattr(scrub, "rules_sha256", lambda *a: "0" * 64),
+                         lambda: setattr(scrub, "rules_sha256", _ORIG_RULES_SHA))):
+                    reset()
+                    mutate()
+                    with mock.patch.object(scrub, "_find_spans", wraps=scrub._find_spans) as spy:
+                        self.assertEqual(scrub.scrub(clean_text, terms), (clean_text, {}))
+                    self.assertGreaterEqual(spy.call_count, 1)
+                    restore()
+                reset()
+                self.assertEqual(scrub.scrub(clean_text, terms), (clean_text, {}))
+
+    def test_verify_and_call_raven_never_use_persistent_cache(self):
+        with tempfile.TemporaryDirectory() as d:
+            home = os.path.join(d, "home")
+            os.makedirs(home)
+            terms_path = os.path.join(d, "terms.txt")
+            with open(terms_path, "w", encoding="utf-8") as f:
+                f.write("")
+            secret_text = _j("password=", fake_secrets()["password_env"].split("=", 1)[1])
+            with clean_env(home, TRACE_PRIVATE_TERMS=terms_path):
+                terms = scrub.Terms()
+                scrub.clear_memory_caches()
+                payload = json.dumps({"state": [{"text": secret_text}]})
+                with mock.patch.object(scrub, "_cache_state",
+                                       side_effect=AssertionError("verify used persistent cache")):
+                    findings = scrub.verify(payload, terms)
+                self.assertIn("secret_assignment", findings)
+                other = secret_text + " "
+                state = [{"role": "user", "content": [{"type": "text", "text": other}]}]
+                with mock.patch.object(scrub, "_cache_state",
+                                       side_effect=AssertionError("call_raven used persistent cache")), \
+                        mock.patch.object(analyze_traces.urllib.request, "urlopen",
+                                          side_effect=AssertionError("network called")) as u:
+                    with self.assertRaises(analyze_traces.ScrubVerificationError):
+                        analyze_traces.call_raven(
+                            state, {"q": {"type": "noul", "instructions": "x"}}, "test-key", terms=terms)
+                self.assertFalse(u.called)
+
+    def test_fingerprint_differs_for_every_marker_variant(self):
+        state = [{"role": "user", "content": [{"type": "text", "text": "hello"}]}]
+        q = {"q": {"type": "noul", "instructions": "x"}}
+        fps = {mode: analyze_traces.fingerprint(state, q, False, markers=mode)
+               for mode in opencode_source.MARKER_MODES}
+        self.assertEqual(len(set(fps.values())), len(opencode_source.MARKER_MODES))
+        self.assertEqual(fps["all"], analyze_traces.fingerprint(state, q, False))
+        self.assertEqual(fps["none"], analyze_traces.fingerprint(state, q, False, markers=False))
+        self.assertEqual(fps["all"], analyze_traces.fingerprint(state, q, False, markers=True))
+
+
+class RetryTest(unittest.TestCase):
+    STATE = [{"role": "user", "content": [{"type": "text", "text": "clean"}]}]
+    Q = {"q": {"type": "noul", "instructions": "x"}}
+
+    def test_retries_connection_errors_on_open_and_read(self):
+        calls = {"open": 0, "read": 0}
+
+        class FailingRead:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                calls["read"] += 1
+                if calls["read"] == 1:
+                    raise ConnectionResetError("reset while reading")
+                return json.dumps({"answers": {}}).encode()
+
+        def fake_urlopen(req, timeout=None):
+            calls["open"] += 1
+            if calls["open"] == 1:
+                raise ConnectionResetError("reset on open")
+            return FailingRead()
+
+        sleeps = []
+        with mock.patch.object(analyze_traces.urllib.request, "urlopen", side_effect=fake_urlopen), \
+                mock.patch.object(analyze_traces.time, "sleep", side_effect=sleeps.append), \
+                mock.patch.object(analyze_traces.random, "uniform", return_value=0.25):
+            res = analyze_traces.call_raven(self.STATE, self.Q, "test-key", retries=3)
+        self.assertEqual(res, {"answers": {}})
+        self.assertEqual(calls, {"open": 3, "read": 2})
+        self.assertEqual(sleeps, [0.25, 0.25])
+
+    def test_429_honours_retry_after_else_jittered_backoff(self):
+        def first_429(headers, sentinel):
+            calls = []
+
+            def fake(req, timeout=None):
+                calls.append(1)
+                if len(calls) == 1:
+                    raise urllib.error.HTTPError(analyze_traces.URL, 429, "rate", headers,
+                                                 io.BytesIO(b"slow"))
+                return _Resp({"answers": {}})
+            return fake
+
+        sleeps = []
+        with mock.patch.object(analyze_traces.urllib.request, "urlopen",
+                               side_effect=first_429({"Retry-After": "7"}, None)), \
+                mock.patch.object(analyze_traces.time, "sleep", side_effect=sleeps.append):
+            res = analyze_traces.call_raven(self.STATE, self.Q, "test-key", retries=1)
+        self.assertEqual(res, {"answers": {}})
+        self.assertEqual(sleeps, [7.0])
+
+        sleeps2 = []
+        with mock.patch.object(analyze_traces.urllib.request, "urlopen",
+                               side_effect=first_429({}, None)), \
+                mock.patch.object(analyze_traces.time, "sleep", side_effect=sleeps2.append), \
+                mock.patch.object(analyze_traces.random, "uniform", return_value=0.75) as uniform:
+            res2 = analyze_traces.call_raven(self.STATE, self.Q, "test-key", retries=1)
+        self.assertEqual(res2, {"answers": {}})
+        self.assertEqual(sleeps2, [0.75])
+        uniform.assert_called()
+
+        # Retry-After as an HTTP-date is honoured as well.
+        when = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=30))
+        sleep3 = []
+        with mock.patch.object(analyze_traces.urllib.request, "urlopen",
+                               side_effect=first_429({"Retry-After": format_datetime(when)}, None)), \
+                mock.patch.object(analyze_traces.time, "sleep", side_effect=sleep3.append):
+            analyze_traces.call_raven(self.STATE, self.Q, "test-key", retries=1)
+        self.assertEqual(len(sleep3), 1)
+        self.assertGreater(sleep3[0], 20.0)
+        self.assertLessEqual(sleep3[0], 30.0)
+
+
+class MultiprocessingTest(unittest.TestCase):
+    def test_jobs_parallel_matches_sequential_and_workers_recollect_secrets(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = make_fixture.Fixture()
+            f.build()
+            db = os.path.join(d, "fixture.db")
+            f.write(db, "parts")
+            terms_path = os.path.join(d, "terms.txt")
+            with open(terms_path, "w", encoding="utf-8") as fh:
+                fh.write("")
+            home = os.path.join(d, "home")
+            os.makedirs(home)
+            secret = fake_secrets()["openai_sk"]
+            script = os.path.join(SCRIPTS, "analyze_traces.py")
+            records, stdout = {}, {}
+            for jobs in (1, 2):
+                out = os.path.join(d, "dry%d.jsonl" % jobs)
+                env = dict(os.environ)
+                env.update({"HOME": home, "USERPROFILE": home,
+                            "TRACE_PRIVATE_TERMS": terms_path,
+                            "OPENAI_API_KEY": secret})
+                env.pop("OPENCODE_SESSION_ID", None)
+                proc = subprocess.run(
+                    [sys.executable, script, "--source", "opencode", "--db", db,
+                     "--out", out, "--dry-run", "--markers", "all", "--jobs", str(jobs)],
+                    cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=True, timeout=180)
+                self.assertEqual(proc.returncode, 0, proc.stderr[-500:])
+                self.assertNotIn(secret, proc.stdout + proc.stderr)
+                raw = Path(out + ".run.json").read_text(encoding="utf-8")
+                self.assertNotIn(secret, raw)
+                stdout[jobs] = proc.stdout
+                records[jobs] = json.loads(raw)
+            self.assertEqual(records[1]["counts"], records[2]["counts"])
+            self.assertEqual(records[1]["counts"]["scrub_replacements"],
+                             records[2]["counts"]["scrub_replacements"])
+            self.assertGreater(records[1]["counts"]["scrub_replacements"].get("known_secret", 0), 0)
+            self.assertIn("known_secret=", stdout[1])
+            self.assertEqual(records[1]["counts"]["segments"], records[2]["counts"]["segments"])
+            self.assertGreater(records[2]["counts"]["segments"], 0)
+
+
 class DeterminismAndSafetyTest(unittest.TestCase):
     def test_version_and_rules_hash(self):
         with open(scrub.RULES_FILE, "rb") as f:
@@ -920,7 +1433,8 @@ class AnalyzeIntegrationTest(unittest.TestCase):
         scrubbed_state = analyze_traces.load_claude_code(Path(transcript))["state"]
         scrubbed_state, _ = scrub.scrub(scrubbed_state, [term])
         self.assertEqual(rec["fingerprint"], analyze_traces.fingerprint(
-            scrubbed_state, analyze_traces.load_questions("perceived_error"), False))
+            scrubbed_state, analyze_traces.load_questions("perceived_error"), False,
+            markers="none"))
 
         with open(report_path, encoding="utf-8") as f:
             report = f.read()

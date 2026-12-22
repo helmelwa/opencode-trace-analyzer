@@ -1,49 +1,60 @@
 {
-  "version": "1.1.0",
+  "version": "1.2.0",
   "patterns": [
     {
       "name": "private_key_pem",
-      "regex": "-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\\s\\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|\\Z)"
+      "regex": "-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\\s\\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|\\Z)",
+      "literal": "private key"
     },
     {
       "name": "url_password",
-      "regex": "(?i)(?<![a-z0-9+.\\-])([a-z][a-z0-9+.\\-]*://[^\\s:/@'\"]*:)[^\\s/@'\"]+@"
+      "regex": "(?i)(?<![a-z0-9+.\\-])([a-z][a-z0-9+.\\-]*://[^\\s:/@'\"]*:)[^\\s/@'\"]+@",
+      "literal": "://"
     },
     {
       "name": "email",
-      "regex": "(?<![A-Za-z0-9._%+\\-])(?!git@)[A-Za-z0-9._%+\\-]+@[A-Za-z0-9.\\-]+\\.(?!(?:png|jpe?g|gif|svg)(?![A-Za-z0-9]))[A-Za-z]{2,}(?![A-Za-z0-9_])"
+      "regex": "(?<![A-Za-z0-9._%+\\-])(?!git@)[A-Za-z0-9._%+\\-]+@[A-Za-z0-9.\\-]+\\.(?!(?:png|jpe?g|gif|svg)(?![A-Za-z0-9]))[A-Za-z]{2,}(?![A-Za-z0-9_])",
+      "literal": "@"
     },
     {
       "name": "authorization_header",
-      "regex": "(?i)\\bAuthorization\\s*:\\s*[\"']?[A-Za-z][A-Za-z0-9._-]*[ \\t]+[A-Za-z0-9._~+/=-]{8,}"
+      "regex": "(?i)\\bAuthorization\\s*:\\s*[\"']?[A-Za-z][A-Za-z0-9._-]*[ \\t]+[A-Za-z0-9._~+/=-]{8,}",
+      "literal": "authorization"
     },
     {
       "name": "cookie_header",
-      "regex": "(?i)\\b(?:Set-)?Cookie\\s*:\\s*[A-Za-z0-9!#$%&'*+.^_`|~\\-]+=[^\\r\\n]+"
+      "regex": "(?i)\\b(?:Set-)?Cookie\\s*:\\s*[A-Za-z0-9!#$%&'*+.^_`|~\\-]+=[^\\r\\n]+",
+      "literal": "cookie"
     },
     {
       "name": "bearer_token",
-      "regex": "(?i)Bearer\\s+[A-Za-z0-9._~+/=\\-]{20,}"
+      "regex": "(?i)Bearer\\s+[A-Za-z0-9._~+/=\\-]{20,}",
+      "literal": "bearer"
     },
     {
       "name": "jwt",
-      "regex": "(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}"
+      "regex": "(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}",
+      "literal": "eyj"
     },
     {
       "name": "openai_key",
-      "regex": "(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{16,}"
+      "regex": "(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{16,}",
+      "literal": "sk-"
     },
     {
       "name": "github_token",
-      "regex": "(?<![A-Za-z0-9_])gh[pousr]_[A-Za-z0-9]{20,}"
+      "regex": "(?<![A-Za-z0-9_])gh[pousr]_[A-Za-z0-9]{20,}",
+      "literal": "gh"
     },
     {
       "name": "github_pat",
-      "regex": "(?<![A-Za-z0-9_])github_pat_[A-Za-z0-9_]{30,}"
+      "regex": "(?<![A-Za-z0-9_])github_pat_[A-Za-z0-9_]{30,}",
+      "literal": "github_pat_"
     },
     {
       "name": "aws_secret_key",
-      "regex": "(?i)\\baws[_-]?secret[_-]?(?:access[_-]?)?key\\b\\s*[:=]\\s*['\"]?[A-Za-z0-9/+=]{16,}"
+      "regex": "(?i)\\baws[_-]?secret[_-]?(?:access[_-]?)?key\\b\\s*[:=]\\s*['\"]?[A-Za-z0-9/+=]{16,}",
+      "literal": "aws"
     },
     {
       "name": "aws_access_key_id",
@@ -51,39 +62,83 @@
     },
     {
       "name": "google_api_key",
-      "regex": "(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{35,}"
+      "regex": "(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{35,}",
+      "literal": "aiza"
     },
     {
       "name": "slack_token",
-      "regex": "(?<![A-Za-z0-9_-])(?:xox[a-z]-[A-Za-z0-9-]{10,}|xapp-[A-Za-z0-9-]{10,})"
+      "regex": "(?<![A-Za-z0-9_-])(?:xox[a-z]-[A-Za-z0-9-]{10,}|xapp-[A-Za-z0-9-]{10,})",
+      "literal": "x"
     },
     {
       "name": "langsmith_key",
-      "regex": "(?<![A-Za-z0-9_])lsv2_[A-Za-z0-9_]{20,}"
+      "regex": "(?<![A-Za-z0-9_])lsv2_[A-Za-z0-9_]{20,}",
+      "literal": "lsv2_"
     },
     {
       "name": "tailscale_key",
-      "regex": "(?<![A-Za-z0-9_-])tskey-[A-Za-z0-9_-]{10,}"
+      "regex": "(?<![A-Za-z0-9_-])tskey-[A-Za-z0-9_-]{10,}",
+      "literal": "tskey-"
     },
     {
       "name": "huggingface_token",
-      "regex": "(?<![A-Za-z0-9_])hf_[A-Za-z0-9]{20,}"
+      "regex": "(?<![A-Za-z0-9_])hf_[A-Za-z0-9]{20,}",
+      "literal": "hf_"
     },
     {
       "name": "npm_token",
-      "regex": "(?<![A-Za-z0-9_])npm_[A-Za-z0-9]{20,}"
+      "regex": "(?<![A-Za-z0-9_])npm_[A-Za-z0-9]{20,}",
+      "literal": "npm_"
     },
     {
       "name": "gitlab_pat",
-      "regex": "(?<![A-Za-z0-9_-])glpat-[A-Za-z0-9_-]{20,}"
+      "regex": "(?<![A-Za-z0-9_-])glpat-[A-Za-z0-9_-]{20,}",
+      "literal": "glpat-"
     },
     {
       "name": "json_secret",
-      "regex": "(?i)(?<![A-Za-z0-9_-])\\\\*([\"'])([A-Za-z0-9_-]{0,32}(?:api[_-]?key|secret|token|passw(?:or)?d|credential|authorization|auth[_-]?header|cookie)[A-Za-z0-9_-]{0,32})\\\\*\\1\\s*:\\s*\\\\*\\1(?!\\[(?:REDACTED:[a-z0-9_]+|PRIVATE)\\])([^\\s\"'\\\\\\r\\n][^\"'\\\\\\r\\n]*)\\\\*\\1"
+      "regex": "(?i)(?<![A-Za-z0-9_-])\\\\*([\"'])([A-Za-z0-9_-]{0,32}(?:api[_-]?key|secret|token|passw(?:or)?d|credential|authorization|auth[_-]?header|cookie)[A-Za-z0-9_-]{0,32})\\\\*\\1\\s*:\\s*\\\\*\\1(?!\\[(?:REDACTED:[a-z0-9_]+|PRIVATE)\\])([^\\s\"'\\\\\\r\\n][^\"'\\\\\\r\\n]*)\\\\*\\1",
+      "literal": ":"
     },
     {
       "name": "secret_assignment",
-      "regex": "(?i)\\b([A-Z0-9_]{0,32}(?:api[_-]?key|secret|token|passw(?:or)?d)[A-Z0-9_]{0,32})(\\s*[=:]\\s*)(['\"]?)(?!\\S*[()])([^\\s'\",()\\[\\]]{8,})\\3"
+      "regex": "(?i)\\b([A-Z0-9_]{0,32}(?:api[_-]?key|secret|token|passw(?:or)?d)[A-Z0-9_]{0,32})(\\s*:\\s*)(['\"]?)(?!\\S*[()])([^\\s'\",()\\[\\]]{8,})\\3",
+      "literal": ":"
+    },
+    {
+      "name": "secret_assignment",
+      "regex": "(?i)\\b([A-Z0-9_]{0,32}(?:api[_-]?key|secret|token|passw(?:or)?d)[A-Z0-9_]{0,32})(\\s*=\\s*)(['\"]?)(?!\\S*[()])([^\\s'\",()\\[\\]]{8,})\\3",
+      "literal": "="
+    },
+    {
+      "name": "private_key_json",
+      "regex": "(?i)(?<![A-Za-z0-9_.-])\\\\*([\"'])([^\"'\\\\\\r\\n]{1,80})\\\\*\\1\\s*:\\s*\\\\*\\1(?!\\[(?:REDACTED:[a-z0-9_]+|PRIVATE)\\])([^\"'\\\\\\r\\n][^\"'\\\\\\r\\n]*)\\\\*\\1",
+      "literal": "private"
+    },
+    {
+      "name": "private_key_assignment",
+      "regex": "(?i)(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]{1,80})(\\s*[:=]\\s*)(['\"]?)(?!\\[(?:REDACTED:[a-z0-9_]+|PRIVATE)\\])([^\\s'\",()\\[\\]]{8,})\\3",
+      "literal": "private"
+    },
+    {
+      "name": "privkey_hex",
+      "regex": "(?i)(?<![A-Za-z0-9_])privkey:[0-9a-f]+(?![A-Za-z0-9])",
+      "literal": "privkey:"
+    },
+    {
+      "name": "hex_secret_json",
+      "regex": "(?i)(?<![A-Za-z0-9_.-])\\\\*([\"'])([^\"'\\\\\\r\\n]{1,80})\\\\*\\1\\s*:\\s*\\\\*\\1([0-9a-f]{32,})\\\\*\\1",
+      "literal": ":"
+    },
+    {
+      "name": "hex_secret_assignment",
+      "regex": "(?i)(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]{1,80})(\\s*:\\s*)(['\"]?)([0-9a-f]{32,})\\3(?![0-9A-Za-z_])",
+      "literal": ":"
+    },
+    {
+      "name": "hex_secret_assignment",
+      "regex": "(?i)(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]{1,80})(\\s*=\\s*)(['\"]?)([0-9a-f]{32,})\\3(?![0-9A-Za-z_])",
+      "literal": "="
     }
   ]
 }

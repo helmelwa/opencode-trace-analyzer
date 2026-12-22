@@ -2,13 +2,14 @@
   "name": "agent-trace-analyzer",
   "version": "0.1.1",
   "license": "MIT",
-  "description": "Analyze local Claude Code and Codex session transcripts with LangChain's raven-1 trajectory model",
+  "description": "Analyze local OpenCode, Claude Code and Codex sessions: local stats, raven-1 quoted findings, and a Gemini decision check that confirms each quote before it is reported",
   "author": {
     "name": "Harrison Chase"
   },
   "keywords": [
     "traces",
     "evals",
+    "opencode",
     "claude-code",
     "codex",
     "raven-1",
@@ -16,15 +17,15 @@
   ],
   "skills": "./skills/",
   "interface": {
-    "displayName": "Agent Trace Analyzer",
-    "shortDescription": "Ask questions about your coding-agent sessions",
-    "longDescription": "Runs LangChain's raven-1 trajectory model over your local Claude Code and Codex transcripts. You write the questions; it answers with quoted evidence and the transcript line each quote came from.",
+    "displayName": "OpenCode Trace Analyzer",
+    "shortDescription": "Find where coding agents waste tokens and what to change",
+    "longDescription": "Runs local stats, LangChain's raven-1 trajectory model and a Gemini decision check over your local OpenCode, Claude Code and Codex sessions. You choose the questions; raven-1 proposes quoted findings and only findings confirmed by Gemini are reported.",
     "developerName": "Harrison Chase",
     "category": "Developer Tools",
     "defaultPrompt": [
-      "How did my recent coding-agent sessions go?",
-      "Find things I keep correcting my coding agent about.",
-      "Mine my sessions for preferences worth putting in my instructions file."
+      "Analyze my recent OpenCode sessions and tell me what to change.",
+      "Where do my agents waste tokens?",
+      "Find things I keep correcting my coding agent about."
     ]
   }
 }

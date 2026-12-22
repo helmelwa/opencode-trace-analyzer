@@ -34,6 +34,21 @@ MARKER_PREFIX = "[harness event, not user speech]"
 SECRET_TOOL_PATTERNS = ("blindfold.*", "*credential*", "*secret*", "*password*")
 REDACTED_TOOL = "[REDACTED:secret_tool]"
 TRUNCATED_MARKER = "[output truncated by harness]"
+MARKER_MODES = ("none", "nested", "events", "all")
+
+
+def marker_flags(markers):
+    """Return (nested_in_tool_results, harness_event_items) for the marker switch.
+    True means all, False means none, strings are none|nested|events|all."""
+    if markers is True:
+        return True, True
+    if markers is False:
+        return False, False
+    if isinstance(markers, str):
+        mode = markers.lower()
+        if mode in MARKER_MODES:
+            return mode in ("nested", "all"), mode in ("events", "all")
+    raise ValueError("markers must be True, False, or one of: none, nested, events, all")
 
 REQUIRED_COLUMNS = {
     "session_v2": ("id", "parent_id", "project_id", "directory", "time_created", "time_updated"),
@@ -288,6 +303,7 @@ def _nested_calls(state):
 
 
 def _tool_result_content(name, state, secret, markers):
+    nested_markers, _event_markers = marker_flags(markers)
     if secret:
         return REDACTED_TOOL
     md = state.get("metadata") if isinstance(state.get("metadata"), dict) else {}
@@ -304,7 +320,7 @@ def _tool_result_content(name, state, secret, markers):
         ex = md.get("exit")
         if ex not in (None, "", 0, "0", False) and not _exit_in_text(text, ex):
             text = (text + "\n" if text else "") + "[exit code: %s]" % ex
-    if markers:
+    if nested_markers:
         if name == "execute" and nested:
             lines = []
             for tc in nested:
@@ -353,6 +369,7 @@ def _comment_lines(text, md):
 
 def load(db, session_id, keep_thinking=True, markers=True):
     """Load one OpenCode session into Anthropic Messages items (see module docstring)."""
+    nested_markers, event_markers = marker_flags(markers)
     con = _connect(db)
     try:
         _check_schema(con)
@@ -452,7 +469,7 @@ def load(db, session_id, keep_thinking=True, markers=True):
             md = d.get("metadata") if isinstance(d.get("metadata"), dict) else {}
             child = md.get("childID")
             if child:
-                if markers:
+                if event_markers:
                     marker = "subagent finished (childID=%s%s)" % (
                         child, ", state=" + str(md.get("state")) if md.get("state") else "")
                     blocks = [{"type": "text", "text": MARKER_PREFIX + " " + marker}]
@@ -468,7 +485,7 @@ def load(db, session_id, keep_thinking=True, markers=True):
             delta = md.get("instructionDelta")
             keys = sorted(delta.keys()) if isinstance(delta, dict) and delta else []
             if keys:
-                if markers:
+                if event_markers:
                     add("user", [{"type": "text", "text": MARKER_PREFIX + " instructions changed: " + ", ".join(keys)}],
                         seq, ts, mid)
             else:
@@ -476,28 +493,28 @@ def load(db, session_id, keep_thinking=True, markers=True):
 
         elif mtype == "compaction":
             reason = d.get("reason") or "unknown"
-            if markers:
+            if event_markers:
                 add("user", [{"type": "text", "text": MARKER_PREFIX + " compaction reason=%s" % reason}],
                     seq, ts, mid)
             cuts.append(len(state))
 
         elif mtype == "model-switched":
-            if markers:
+            if event_markers:
                 add("user", [{"type": "text", "text": MARKER_PREFIX + " model switched: %s -> %s" % (
                     _model_label(d.get("previous")), _model_label(d.get("model")))}], seq, ts, mid)
 
         elif mtype == "agent-switched":
-            if markers:
+            if event_markers:
                 add("user", [{"type": "text", "text": MARKER_PREFIX + " agent switched: %s -> %s" % (
                     d.get("previous", "?"), d.get("agent", "?"))}], seq, ts, mid)
 
         elif mtype == "idle":
             outcome = d.get("outcome")
             if outcome == "interrupted":
-                if markers:
+                if event_markers:
                     add("user", [{"type": "text", "text": MARKER_PREFIX + " turn ended interrupted"}], seq, ts, mid)
             elif outcome == "failed":
-                if markers:
+                if event_markers:
                     err = d.get("error")
                     if isinstance(err, dict):
                         etype = err.get("type") or "unknown"

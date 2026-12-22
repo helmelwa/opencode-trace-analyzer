@@ -4,13 +4,13 @@
     "name": "Harrison Chase"
   },
   "metadata": {
-    "description": "Analyze local Claude Code and Codex session transcripts with LangChain's raven-1 trajectory model"
+    "description": "Analyze local OpenCode, Claude Code and Codex sessions: local stats, raven-1 quoted findings, and a Gemini decision check that confirms each quote"
   },
   "plugins": [
     {
       "name": "agent-trace-analyzer",
       "source": "./",
-      "description": "Ask raven-1 your own questions about your coding-agent sessions and get quoted evidence with transcript line numbers"
+      "description": "Find where coding agents waste tokens, make errors or repeat corrections, and what to change; only findings confirmed by a second model are reported"
     }
   ]
 }

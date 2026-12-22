@@ -90,10 +90,13 @@ class Base(unittest.TestCase):
         return json.loads(Path(out_path + ".run.json").read_text(encoding="utf-8"))
 
     def dry_run(self, layout="parts", extra=(), out_name="out.jsonl"):
+        extra = list(extra)
+        if "--markers" not in extra and "--no-markers" not in extra:
+            extra = ["--markers", "all"] + extra
         out = self.path(out_name)
         code, so, se = self.run_cli([
             "--source", "opencode", "--db", self.dbs[layout], "--out", out,
-            "--dry-run"] + list(extra))
+            "--dry-run"] + extra)
         self.assert_ok(code, so, se)
         return out, so, se
 
@@ -165,7 +168,8 @@ class DryRunTests(Base):
             out = self.path("dry_%s.jsonl" % layout)
             with mock.patch("urllib.request.urlopen", side_effect=AssertionError("network in dry-run")) as m:
                 code, so, se = self.run_cli([
-                    "--source", "opencode", "--db", self.dbs[layout], "--out", out, "--dry-run"])
+                    "--source", "opencode", "--db", self.dbs[layout], "--out", out, "--dry-run",
+                    "--markers", "all"])
             self.assert_ok(code, so, se)
             self.assertEqual(m.call_count, 0)
             self.assertIn("opencode sessions selected: 15 root, 2 child; analyzed: 12 root, 2 child", so)
@@ -254,7 +258,8 @@ class DryRunTests(Base):
         out = self.path("blocked.jsonl")
         with mock.patch.object(scrub, "verify", return_value={"openai_key": 1}):
             code, so, se = self.run_cli([
-                "--source", "opencode", "--db", self.db, "--out", out, "--dry-run"])
+                "--source", "opencode", "--db", self.db, "--out", out, "--dry-run",
+                "--markers", "all"])
         self.assert_ok(code, so, se)
         rec = self.run_record(out)
         self.assertEqual(rec["counts"]["segments_blocked"], 15)
@@ -374,7 +379,9 @@ class SamplingAndSegmentationTests(Base):
         self.assertNotEqual(fp_on, fp_off)
         self.assertEqual(fp_on, analyze_traces.fingerprint(state, q, False))
         orig = opencode_source.load
-        for extra, expected_markers in (([], True), (["--no-markers"], False)):
+        for extra, expected_markers in (
+                ([], "none"), (["--no-markers"], "none"), (["--markers", "all"], "all"),
+                (["--markers", "nested"], "nested"), (["--markers", "events"], "events")):
             calls = []
 
             def spy(db, sid, **kw):
@@ -387,7 +394,7 @@ class SamplingAndSegmentationTests(Base):
                     "--source", "opencode", "--db", self.db, "--out", out, "--dry-run"] + extra)
             self.assert_ok(code, so, se)
             self.assertTrue(calls)
-            self.assertTrue(all(c.get("markers") is expected_markers for c in calls))
+            self.assertTrue(all(c.get("markers") == expected_markers for c in calls))
             self.assertTrue(all(c.get("keep_thinking") is True for c in calls))
 
 
@@ -410,7 +417,7 @@ class RunRecordAndDumpTests(Base):
         self.assertEqual(os.path.normcase(os.path.abspath(rec["scope"]["db"])),
                          os.path.normcase(os.path.abspath(self.db)))
         self.assertEqual(rec["scope"]["min_messages"], 4)
-        self.assertEqual(rec["scope"]["markers"], True)
+        self.assertEqual(rec["scope"]["markers"], "all")
         self.assertEqual(rec["scope"]["sample"], None)
         self.assertEqual(len(rec["question_files"]), 1)
         ex_sha = hashlib.sha256(analyze_traces.EXAMPLES.read_bytes()).hexdigest()
@@ -465,7 +472,7 @@ class RunRecordAndDumpTests(Base):
         with mock.patch("urllib.request.urlopen", side_effect=AssertionError("network in dump")) as m:
             code, so, se = self.run_cli([
                 "--source", "opencode", "--db", self.db, "--out", out,
-                "--dump-dir", d1])
+                "--dump-dir", d1, "--markers", "all"])
         self.assert_ok(code, so, se)
         self.assertEqual(m.call_count, 0)
         self.assertFalse(os.path.exists(out))
@@ -495,13 +502,13 @@ class RunRecordAndDumpTests(Base):
         d2 = self.path("dump2")
         code, so, se = self.run_cli([
             "--source", "opencode", "--db", self.db, "--out", self.path("d2.jsonl"),
-            "--dump-dir", d2])
+            "--dump-dir", d2, "--markers", "all"])
         self.assert_ok(code, so, se)
         self.assertEqual(jsons, sorted(n[:-5] for n in os.listdir(d2) if n.endswith(".json") and n != "mapping.json"))
         d3 = self.path("dump3")
         code, so, se = self.run_cli([
             "--source", "opencode", "--db", self.db, "--out", self.path("d3.jsonl"),
-            "--dump-dir", d3, "--seed", "7"])
+            "--dump-dir", d3, "--seed", "7", "--markers", "all"])
         self.assert_ok(code, so, se)
         js3 = sorted(n[:-5] for n in os.listdir(d3) if n.endswith(".json") and n != "mapping.json")
         self.assertEqual(len(js3), 15)
@@ -512,7 +519,7 @@ class RunRecordAndDumpTests(Base):
         with mock.patch.object(scrub, "verify", return_value={"openai_key": 1}):
             code, so, se = self.run_cli([
                 "--source", "opencode", "--db", self.db, "--out", self.path("b.jsonl"),
-                "--dump-dir", d])
+                "--dump-dir", d, "--markers", "all"])
         self.assert_ok(code, so, se)
         names = os.listdir(d)
         self.assertEqual(names, ["mapping.json"])

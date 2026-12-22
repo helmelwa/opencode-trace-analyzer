@@ -29,16 +29,23 @@ required unless --yes.
 import argparse
 import collections
 import concurrent.futures as cf
+import contextlib
 import datetime
 import hashlib
+import http.client
+import io
 import json
+import multiprocessing as mp
 import os
+import random
 import re
+import socket
 import statistics
 import sys
 import time
 import urllib.error
 import urllib.request
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 import opencode_cli
@@ -318,10 +325,23 @@ def label(r):
 # --------------------------------------------------------------------------
 # Resume: answers already in --out are reused, so nothing is uploaded twice
 # --------------------------------------------------------------------------
+def _marker_mode(markers):
+    if markers is True:
+        return "all"
+    if markers is False:
+        return "none"
+    if isinstance(markers, str):
+        mode = markers.lower()
+        if mode in opencode_source.MARKER_MODES:
+            return mode
+    raise ValueError("markers must be True, False, or one of: none, nested, events, all")
+
+
 def fingerprint(state, questions, no_evidence, markers=True):
     blob = [MODEL, questions, state, no_evidence]
-    if not markers:
-        blob.append("no-markers")
+    mode = _marker_mode(markers)
+    if mode != "all":
+        blob.append("markers=" + mode)
     blob = json.dumps(blob, sort_keys=True)
     return hashlib.sha256(blob.encode()).hexdigest()
 
@@ -415,6 +435,45 @@ class ScrubVerificationError(Exception):
             "%s=%d" % (name, count) for name, count in self.findings.items()))
 
 
+def _retry_after_seconds(err):
+    headers = getattr(err, "headers", None)
+    value = None
+    if headers is not None:
+        try:
+            value = headers.get("Retry-After")
+            if value is None:
+                value = headers.get("retry-after")
+        except Exception:
+            value = None
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        secs = float(text)
+        if secs != secs:
+            return None
+        return max(0.0, secs)
+    except ValueError:
+        pass
+    try:
+        when = parsedate_to_datetime(text)
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=datetime.timezone.utc)
+        return max(0.0, (when - datetime.datetime.now(datetime.timezone.utc)).total_seconds())
+    except Exception:
+        return None
+
+
+def _backoff_delay(attempt):
+    # exponential backoff with full jitter
+    return random.uniform(0.0, float(2 ** attempt))
+
+
+_RETRYABLE_READ_ERRORS = (ConnectionError, http.client.HTTPException, socket.timeout, TimeoutError)
+
+
 def call_raven(state, questions, key, retries=4, terms=()):
     payload = json.dumps({"model": MODEL, "state": state, "questions": questions})
     body = payload.encode()
@@ -432,14 +491,29 @@ def call_raven(state, questions, key, retries=4, terms=()):
             with urllib.request.urlopen(req, timeout=300) as r:
                 return json.load(r)
         except urllib.error.HTTPError as e:
-            text = e.read().decode(errors="replace")[:1500]
-            if e.code in (429, 500, 502, 503, 504) and attempt < retries:
-                time.sleep(2 ** attempt)
-                continue
+            try:
+                text = e.read().decode(errors="replace")[:1500]
+            except Exception:
+                text = ""
+            if attempt < retries:
+                if e.code == 429:
+                    wait = _retry_after_seconds(e)
+                    if wait is None:
+                        wait = _backoff_delay(attempt)
+                    time.sleep(wait)
+                    continue
+                if e.code in (500, 502, 503, 504):
+                    time.sleep(_backoff_delay(attempt))
+                    continue
             raise RuntimeError("HTTP %d: %s" % (e.code, text))
         except urllib.error.URLError as e:
             if attempt < retries:
-                time.sleep(2 ** attempt)
+                time.sleep(_backoff_delay(attempt))
+                continue
+            raise RuntimeError(str(e))
+        except _RETRYABLE_READ_ERRORS as e:
+            if attempt < retries:
+                time.sleep(_backoff_delay(attempt))
                 continue
             raise RuntimeError(str(e))
 
@@ -614,6 +688,93 @@ def payload_findings(state, questions, terms):
     return scrub.verify(payload, terms)
 
 
+_WORKER_TERMS = None
+
+
+def _set_worker_terms(terms):
+    global _WORKER_TERMS
+    _WORKER_TERMS = terms
+
+
+def _worker_terms():
+    global _WORKER_TERMS
+    if _WORKER_TERMS is None:
+        # Re-collect secrets locally in each worker process; never pass them in task args.
+        with contextlib.redirect_stderr(io.StringIO()):
+            _WORKER_TERMS = scrub.load_terms()
+    return _WORKER_TERMS
+
+
+def _is_mocked(fn):
+    return hasattr(fn, "mock_calls") or getattr(type(fn), "__module__", "").startswith("unittest.mock")
+
+
+def _can_parallelize(source):
+    if _is_mocked(scrub.scrub):
+        return False
+    if source == "opencode":
+        return not _is_mocked(opencode_source.load)
+    return not _is_mocked(SOURCES[source]["load"])
+
+
+def _prepare_session_task(task):
+    source = task["source"]
+    min_messages = task["min_messages"]
+    keep_thinking = task["keep_thinking"]
+    turns = task["turns"]
+    markers_mode = task["markers"]
+    res = {"session": None, "parts": [], "scrub_counts": {},
+           "left_out": {}, "skipped": {}, "big": []}
+
+    def bump(why):
+        res["skipped"][why] = res["skipped"].get(why, 0) + 1
+
+    if source == "opencode":
+        db = task["db"]
+        try:
+            s = opencode_source.load(db, task["sid"], keep_thinking=keep_thinking, markers=markers_mode)
+        except (OSError, ValueError):
+            bump("session failed to load")
+            return res
+        f = db
+    else:
+        f = task["path"]
+        s = SOURCES[source]["load"](f, keep_thinking=keep_thinking)
+    if s.get("skip"):
+        bump(s["skip"])
+        return res
+    if s.get("left_out"):
+        res["left_out"] = dict(s["left_out"])
+    if len(s["state"]) < min_messages:
+        bump("shorter than %d messages" % min_messages)
+        return res
+    terms = _worker_terms()
+    s["state"], res["scrub_counts"] = scrub.scrub(s["state"], terms)  # evidence offsets refer to this scrubbed text
+    s["file"] = f
+    if source == "opencode":
+        parts = opencode_cli.split_segments(s, turns, s.get("cuts", ()), _is_user_turn)
+        kept = []
+        for part in parts:
+            if len(part["state"]) < min_messages:
+                bump("segment shorter than %d messages" % min_messages)
+            else:
+                kept.append(part)
+        parts = kept
+    else:
+        parts = split_turns(s, turns) if turns else [s]
+    for part in parts:
+        part["size"] = len(json.dumps(part["state"]))
+    big = [p for p in parts if p["size"] > MAX_BYTES]
+    res["big"] = [(label(p), p["size"]) for p in big]
+    if big:
+        res["skipped"]["over the request limit"] = len(big)
+    parts = [p for p in parts if p["size"] <= MAX_BYTES]
+    if parts:
+        res["session"] = s
+        res["parts"] = parts
+    return res
+
+
 def main():
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -636,7 +797,9 @@ def main():
     ap.add_argument("--no-thinking", action="store_true", help="do not send reasoning/thinking")
     ap.add_argument("--no-evidence", action="store_true", help="drop evidence passages from the output")
     ap.add_argument("--show", type=int, default=2, help="evidence passages to print per answer (default 2)")
-    ap.add_argument("--concurrency", type=int, default=4)
+    ap.add_argument("--concurrency", type=int, default=16)
+    ap.add_argument("--jobs", type=int, default=None,
+                    help="worker processes for session loading/scrubbing (default: all CPU cores)")
     ap.add_argument("--turns", type=int, help="judge each run of N user messages separately (more requests)")
     ap.add_argument("--rank-by", help="question id that orders the report (default: first yes/no or score question)")
     ap.add_argument("--fresh", action="store_true", help="ignore answers already in --out and upload again")
@@ -646,7 +809,10 @@ def main():
     ap.add_argument("--yes", action="store_true", help="skip the upload confirmation")
     ap.add_argument("--db", help="OpenCode database path (only for --source opencode)")
     ap.add_argument("--roots-only", action="store_true", help="opencode: leave out child sessions")
-    ap.add_argument("--no-markers", action="store_true", help="opencode: omit harness/trajectory markers (A/B variant)")
+    ap.add_argument("--markers", choices=opencode_source.MARKER_MODES, default=None,
+                    help="opencode: harness markers to include (default: none)")
+    ap.add_argument("--no-markers", action="store_true",
+                    help="opencode: both marker kinds off (same as --markers none)")
     ap.add_argument("--sample", type=int, help="opencode: take N randomly chosen session families (seed: --seed)")
     ap.add_argument("--seed", type=int, default=opencode_cli.DEFAULT_SEED, help="sampling/dump seed (default 20261221)")
     ap.add_argument("--exclude-file", help="opencode: file of session ids or prefixes to exclude, one per line")
@@ -661,12 +827,16 @@ def main():
     if a.source != "opencode":
         if a.db:
             sys.exit("--db only applies to --source opencode")
-        if a.roots_only or a.no_markers or a.sample is not None or a.exclude_file:
-            sys.exit("--roots-only, --no-markers, --sample and --exclude-file only apply to --source opencode")
+        if a.roots_only or a.no_markers or a.markers is not None or a.sample is not None or a.exclude_file:
+            sys.exit("--roots-only, --markers, --no-markers, --sample and --exclude-file only apply to --source opencode")
     elif a.paths:
         sys.exit("--source opencode reads its database with --db PATH; positional paths are not accepted")
     if a.sample is not None and a.sample < 1:
         sys.exit("--sample must be at least 1")
+    if a.jobs is not None and a.jobs < 1:
+        sys.exit("--jobs must be at least 1")
+    jobs = a.jobs if a.jobs is not None else (os.cpu_count() or 1)
+    marker_mode = "none" if a.no_markers or a.markers is None else a.markers
     if a.dump_dir and opencode_cli.is_inside_git(a.dump_dir):
         sys.exit("refusing --dump-dir inside a git repository: %s" % a.dump_dir)
     src = SOURCES[a.source]
@@ -704,58 +874,46 @@ def main():
 
     sessions, units, skipped = [], [], collections.Counter()
     scrub_counts, left_out = collections.Counter(), collections.Counter()
-    items = [(sid, None) for sid in opencode_info["ids"]] if a.source == "opencode" else [(None, f) for f in files]
-    for sid, f in items:
-        if a.source == "opencode":
-            try:
-                s = opencode_source.load(opencode_info["db"], sid, keep_thinking=not a.no_thinking,
-                                         markers=not a.no_markers)
-            except (OSError, ValueError):
-                skipped["session failed to load"] += 1
-                continue
-            f = opencode_info["db"]
-        else:
-            s = src["load"](f, keep_thinking=not a.no_thinking)
-        if s.get("skip"):
-            skipped[s["skip"]] += 1
-            continue
-        if s.get("left_out"):
-            left_out.update(s["left_out"])
-        if len(s["state"]) < a.min_messages:
-            skipped["shorter than %d messages" % a.min_messages] += 1
-            continue
-        s["state"], counts = scrub.scrub(s["state"], terms)  # evidence offsets refer to this scrubbed text
-        scrub_counts.update(counts)
-        s["file"] = f
-        if a.source == "opencode":
-            parts = opencode_cli.split_segments(s, a.turns, s.get("cuts", ()), _is_user_turn)
-            kept = []
-            for part in parts:
-                if len(part["state"]) < a.min_messages:
-                    skipped["segment shorter than %d messages" % a.min_messages] += 1
-                else:
-                    kept.append(part)
-            parts = kept
-        else:
-            parts = split_turns(s, a.turns) if a.turns else [s]
-        for part in parts:
-            part["size"] = len(json.dumps(part["state"]))
-        big = [p for p in parts if p["size"] > MAX_BYTES]
-        for p in big:
-            print("skip %s: %.1f MB exceeds request limit" % (label(p), p["size"] / 1e6), file=sys.stderr)
-            skipped["over the request limit"] += 1
-        parts = [p for p in parts if p["size"] <= MAX_BYTES]
-        if not parts:
-            continue
-        sessions.append(s)
-        units += parts
-        if a.limit and len(sessions) >= a.limit:
-            break
+    tasks = []
+    if a.source == "opencode":
+        for sid in opencode_info["ids"]:
+            tasks.append({"source": "opencode", "sid": sid, "db": opencode_info["db"],
+                          "min_messages": a.min_messages, "turns": a.turns,
+                          "keep_thinking": not a.no_thinking, "markers": marker_mode})
+    else:
+        for f in files:
+            tasks.append({"source": a.source, "path": f, "min_messages": a.min_messages,
+                          "turns": a.turns, "keep_thinking": not a.no_thinking,
+                          "markers": marker_mode})
+
+    def consume(res):
+        skipped.update(res["skipped"])
+        left_out.update(res["left_out"])
+        scrub_counts.update(res["scrub_counts"])
+        for lab, size in res["big"]:
+            print("skip %s: %.1f MB exceeds request limit" % (lab, size / 1e6), file=sys.stderr)
+        if res["session"] is not None:
+            sessions.append(res["session"])
+            units.extend(res["parts"])
+
+    if jobs > 1 and len(tasks) > 1 and _can_parallelize(a.source):
+        mp_ctx = mp.get_context("spawn")
+        with cf.ProcessPoolExecutor(max_workers=jobs, mp_context=mp_ctx) as ex:
+            for res in ex.map(_prepare_session_task, tasks):
+                consume(res)
+                if a.limit and len(sessions) >= a.limit:
+                    break
+    else:
+        _set_worker_terms(terms)
+        for task in tasks:
+            consume(_prepare_session_task(task))
+            if a.limit and len(sessions) >= a.limit:
+                break
 
     old = read_records(a.out)
     cache = {} if a.fresh else {r["fingerprint"]: r for r in old if "answers" in r and r.get("fingerprint")}
     for u in units:
-        u["fingerprint"] = fingerprint(u["state"], questions, a.no_evidence, markers=not a.no_markers)
+        u["fingerprint"] = fingerprint(u["state"], questions, a.no_evidence, markers=marker_mode)
     upload = [u for u in units if u["fingerprint"] not in cache]
 
     def unit_findings(u):
@@ -829,7 +987,7 @@ def main():
                 "min_messages": a.min_messages,
                 "turns": a.turns,
                 "roots_only": a.roots_only,
-                "markers": not a.no_markers,
+                "markers": marker_mode,
                 "no_thinking": a.no_thinking,
                 "exclude_count": len(a.exclude),
                 "exclude_file": a.exclude_file,

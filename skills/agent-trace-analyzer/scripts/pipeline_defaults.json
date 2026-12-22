@@ -1,0 +1,20 @@
+{
+  "source": "opencode",
+  "questions": [
+    "perceived_error",
+    "unverified_deliverable",
+    "setup_friction",
+    "overclaimed_success",
+    "durable_preference"
+  ],
+  "questions_file": "../questions/core.json",
+  "raven_model": "langchain/raven-1",
+  "confirm_model": "google/gemini-decision-2",
+  "seed": 20261221,
+  "markers": "none",
+  "threshold": 0.8,
+  "reject_at": 0.2,
+  "concurrency": 16,
+  "batch_limit": 3,
+  "min_messages": 4
+}

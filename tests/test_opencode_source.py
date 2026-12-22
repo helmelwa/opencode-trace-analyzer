@@ -419,6 +419,64 @@ class ExpectedContentTests(FixtureCase):
             self.assertNotIn("[output truncated by harness]", body)
             self.assertIn("fixture log line 2", body)
 
+    def test_marker_modes_split_events_and_tool_result_markers(self):
+        for mode, flags in (("none", (False, False)), ("nested", (True, False)),
+                            ("events", (False, True)), ("all", (True, True))):
+            self.assertEqual(opencode_source.marker_flags(mode), flags)
+        self.assertEqual(opencode_source.marker_flags(True), (True, True))
+        self.assertEqual(opencode_source.marker_flags(False), (False, False))
+        for bad in ("both", "", None, 1):
+            with self.assertRaises(ValueError):
+                opencode_source.marker_flags(bad)
+        with self.assertRaises(ValueError):
+            opencode_source.load(self.dbs["parts"], "ses_fix_turns", markers="bogus")
+
+        # all and none stay identical to the old booleans
+        sid = "ses_fix_execute_nested"
+        self.assertEqual(opencode_source.load(self.dbs["parts"], sid, markers=True),
+                         opencode_source.load(self.dbs["parts"], sid, markers="all"))
+        self.assertEqual(opencode_source.load(self.dbs["parts"], sid, markers=False),
+                         opencode_source.load(self.dbs["parts"], sid, markers="none"))
+
+        # nested keeps [nested]/[output truncated] inside tool results but no event items
+        for layout, r in self.both("ses_fix_turns", markers="nested"):
+            self.assertEqual(marker_texts(r), [])
+        for layout, r in self.both("ses_fix_execute_nested", markers="nested"):
+            body = [b for b in tool_blocks(r) if b["type"] == "tool_result"][0]["content"]
+            self.assertIn("[nested] ", body)
+            self.assertEqual(marker_texts(r), [])
+        for layout, r in self.both("ses_fix_truncated", markers="nested"):
+            body = [b for b in tool_blocks(r) if b["type"] == "tool_result"][0]["content"]
+            self.assertIn("[output truncated by harness]", body)
+
+        # events keeps one-line harness event items but no nested/truncated tool-result markers
+        for layout, r in self.both("ses_fix_turns", markers="events"):
+            joined = "\n".join(marker_texts(r))
+            self.assertIn("turn ended interrupted", joined)
+        for layout, r in self.both("ses_fix_execute_nested", markers="events"):
+            body = [b for b in tool_blocks(r) if b["type"] == "tool_result"][0]["content"]
+            self.assertNotIn("[nested]", body)
+            self.assertIn("Fixture execute finished", body)
+        for layout, r in self.both("ses_fix_truncated", markers="events"):
+            body = [b for b in tool_blocks(r) if b["type"] == "tool_result"][0]["content"]
+            self.assertNotIn("[output truncated by harness]", body)
+            self.assertIn("fixture log line 2", body)
+        for layout, r in self.both("ses_fix_parent_subagents", markers="events"):
+            self.assertIn("subagent finished", "\n".join(marker_texts(r)))
+        for layout, r in self.both("ses_fix_parent_subagents", markers="nested"):
+            self.assertEqual(marker_texts(r), [])
+
+        state = {"status": "completed", "content": [{"type": "text", "text": "ok"}],
+                 "metadata": {"truncated": True, "toolCalls": [
+                     {"tool": "read", "status": "completed", "input": {"path": "a"}}]}}
+        for mode, nested, truncated in (("none", False, False), ("nested", True, True),
+                                        ("events", False, False), ("all", True, True),
+                                        (True, True, True), (False, False, False)):
+            with self.subTest(mode=mode):
+                out = opencode_source._tool_result_content("execute", state, False, mode)
+                self.assertEqual("[nested] " in out, nested)
+                self.assertEqual("[output truncated by harness]" in out, truncated)
+
     def test_reasoning_plain_and_encrypted(self):
         for layout, r in self.both("ses_fix_reasoning"):
             thinking = [b["thinking"] for item in r["state"] for b in item["content"] if b["type"] == "thinking"]

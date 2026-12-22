@@ -1,15 +1,16 @@
 {
   "name": "agent-trace-analyzer",
-  "displayName": "Agent Trace Analyzer",
+  "displayName": "OpenCode Trace Analyzer",
   "version": "0.1.1",
   "license": "MIT",
-  "description": "Analyze local Claude Code and Codex session transcripts with LangChain's raven-1 trajectory model",
+  "description": "Analyze local OpenCode, Claude Code and Codex sessions: local stats, raven-1 quoted findings, and a Gemini decision check that confirms each quote before it is reported",
   "author": {
     "name": "Harrison Chase"
   },
   "keywords": [
     "traces",
     "evals",
+    "opencode",
     "claude-code",
     "codex",
     "raven-1",

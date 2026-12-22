@@ -9,21 +9,29 @@ names and counts.
     python scrub.py --check FILE...
 """
 import argparse
+import atexit
 import base64
 import glob
 import hashlib
+import hmac
 import json
 import os
 import re
 import sys
+import time
 import urllib.parse
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 RULES_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "scrub_rules.json")
 DEFAULT_TERMS = "~/.config/agent-trace-analyzer/private_terms.txt"
+CACHE_DIR = "~/.cache/agent-trace-analyzer"
+CACHE_SALT_NAME = "salt"
+CACHE_CLEAN_NAME = "clean_leaves.cache"
+CACHE_LOCK_NAME = "clean_leaves.lock"
 MIN_TERM_LEN = 4
 MIN_KNOWN_SECRET_LEN = 8
 MAX_SCRUB_PASSES = 8
+PREFILTER_ENABLED = True
 
 PLACEHOLDER_RE = re.compile(r"(\[(?:REDACTED:[a-z0-9_]+|PRIVATE)\])")
 SENSITIVE_KEY_RE = re.compile(
@@ -31,6 +39,9 @@ SENSITIVE_KEY_RE = re.compile(
 )
 ENV_NAME_RE = re.compile(r"(?i)(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD)")
 JSON_KEY_RE = re.compile(r"(?i)(?:key|token|secret|password|passwd|access|refresh)")
+_HEX_SECRET_RE = re.compile(r"[0-9a-fA-F]{32,}\Z")
+_SALT_RE = re.compile(r"[0-9a-f]{64}\Z")
+_DIGEST_RE = re.compile(r"[0-9a-f]{64}\Z")
 
 _COUNTER_WORDS = frozenset((
     "max", "min", "num", "count", "counter", "total", "est", "estimate", "estimated",
@@ -39,6 +50,13 @@ _COUNTER_WORDS = frozenset((
     "usage", "source", "rate", "per", "avg", "average", "current", "available", "window",
     "context", "tokens", "tokenizer", "tokenization", "id",
 ))
+
+_HASH_WORDS = frozenset((
+    "hash", "hashes", "hashed", "hashing", "sha", "sha1", "sha256", "sha512",
+    "checksum", "checksums", "digest", "digests", "commit", "commits",
+    "md5", "crc", "hmac",
+))
+_HASH_TAIL_RE = re.compile(r"(?:^|[^a-z])(?:md5|crc(?:32)?|sha\d+|hmac)(?:[^a-z]|$)")
 
 _DICT_WORDS = frozenset((
     "true", "false", "null", "none", "undefined", "yes", "no", "on", "off", "enabled",
@@ -74,7 +92,9 @@ def _rules():
             flags = 0
             for ch in p.get("flags", ""):
                 flags |= {"i": re.I, "m": re.M, "s": re.S, "x": re.X}[ch]
-            out.append((p["name"], re.compile(p["regex"], flags)))
+            lit = p.get("literal")
+            lit = lit.lower() if isinstance(lit, str) else None
+            out.append((p["name"], re.compile(p["regex"], flags), lit))
         _RULES = out
     return _RULES
 
@@ -119,21 +139,38 @@ def _home_patterns():
         pre = r"(?:%s:[\\/]+|[\\/]+%s[\\/]+|[\\/]+mnt[\\/]+%s[\\/]+)" % (letter, letter, letter)
         out.append(re.compile(r"(?<![A-Za-z0-9_])" + pre + body + r"(?![A-Za-z0-9_.-])", re.I))
     else:
-        out.append(re.compile(r"(?<![A-Za-z0-9_])" + sep + body + r"(?![A-Za-z0-9_.-])", re.I))
+        out.append(re.compile(r"(?<![A-Za-z0-9_])(?:" + sep + body + r")(?![A-Za-z0-9_.-])", re.I))
     out.append(re.compile(r"(?i)(?:users|home)" + sep + re.escape(parts[-1])))
     _HOME_RE[home] = tuple(out)
     return _HOME_RE[home]
 
 
-def _term_regex(terms):
-    if not terms:
+def _home_literal():
+    try:
+        name = os.path.basename(os.path.abspath(os.path.expanduser("~"))).lower()
+        return name or None
+    except Exception:
         return None
+
+
+def _term_items(terms):
+    if not terms:
+        return []
     if isinstance(terms, str):
-        terms = [terms]
-    ordered = sorted(set(t for t in terms if t), key=lambda t: (-len(t), t))
+        return [terms]
+    return [t for t in terms if t]
+
+
+def _term_regex(terms):
+    ordered = sorted(set(_term_items(terms)), key=lambda t: (-len(t), t))
     if not ordered:
         return None
     return re.compile("|".join(re.escape(t) for t in ordered), re.IGNORECASE)
+
+
+def _term_literals(terms):
+    lits = {t.lower() for t in _term_items(terms) if isinstance(t, str)}
+    return tuple(sorted(lits)) or None
 
 
 def _safe_repr(self):
@@ -148,6 +185,7 @@ class Terms(list):
     known_secret_count = 0
     _known_re = None
     _known_secrets = ()
+    _known_literals = ()
     __repr__ = _safe_repr
     __str__ = _safe_repr
 
@@ -303,9 +341,9 @@ def _secret_variants(v):
     return forms
 
 
-def _known_regex(secrets):
+def _known_regex(values):
     variants = set()
-    for v in secrets:
+    for v in values:
         variants |= _secret_variants(v)
     if not variants:
         return None
@@ -313,7 +351,14 @@ def _known_regex(secrets):
     return re.compile("|".join(re.escape(x) for x in ordered))
 
 
-def load_terms(path=None):
+def _known_literals(values):
+    variants = set()
+    for v in values:
+        variants |= _secret_variants(v)
+    return tuple(sorted({x.lower() for x in variants})) or ()
+
+
+def _load_terms(path=None, warn_missing=True):
     """Return Terms (a list of private terms). A missing default/explicit terms file
     warns once and leaves loaded=False; a missing TRACE_PRIVATE_TERMS path raises.
     Known local secrets from env vars and local config/auth files are collected in
@@ -347,15 +392,23 @@ def load_terms(path=None):
                     seen.add(t)
                     terms.append(t)
             terms.loaded = True
-    elif not from_env:
+    elif not from_env and warn_missing:
         print("warning: private terms file not found; continuing without private terms", file=sys.stderr)
-    secrets = _collect_known_secrets(warned)
-    terms._known_secrets = tuple(secrets)
-    terms.known_secret_count = len(secrets)
-    terms._known_re = _known_regex(secrets)
+    known = _collect_known_secrets(warned)
+    terms._known_secrets = tuple(known)
+    terms.known_secret_count = len(known)
+    terms._known_re = _known_regex(known)
+    terms._known_literals = _known_literals(known)
     return terms
 
 
+def load_terms(path=None):
+    return _load_terms(path)
+
+
+# --------------------------------------------------------------------------
+# Matching
+# --------------------------------------------------------------------------
 def _key_words(k):
     # split camelCase, snake_case and kebab-case into lowercase words
     parts = re.split(r"[^A-Za-z0-9]+", k)
@@ -378,6 +431,32 @@ def _key_is_counter(k):
         if re.search(r"token(?:izer|ization|ize)", low):
             return True
     return False
+
+
+def _key_is_hashish(k):
+    if not isinstance(k, str):
+        return False
+    if any(w in _HASH_WORDS for w in _key_words(k)):
+        return True
+    return bool(_HASH_TAIL_RE.search(k.lower()))
+
+
+def _key_is_private_key(k):
+    if not isinstance(k, str):
+        return False
+    low = k.lower()
+    return "private" in low and "key" in low
+
+
+def _key_has_secret_word(k):
+    if not isinstance(k, str):
+        return False
+    low = k.lower()
+    return any(w in low for w in ("key", "token", "secret", "password", "passwd"))
+
+
+def _is_hex_secret_text(v):
+    return isinstance(v, str) and bool(_HEX_SECRET_RE.fullmatch(v))
 
 
 def _code_like_value(v):
@@ -416,14 +495,32 @@ def _value_looks_secret(v, min_len=8):
 def _match_valid(name, m):
     if name == "secret_assignment":
         key, value = m.group(1), m.group(4)
-        if _key_is_counter(key):
+        if _key_is_counter(key) or _key_is_hashish(key):
             return False
         return _value_looks_secret(value, 8)
     if name == "json_secret":
         key, value = m.group(2), m.group(3)
-        if _key_is_counter(key):
+        if _key_is_counter(key) or _key_is_hashish(key):
             return False
         return _value_looks_secret(value, 1)
+    if name == "private_key_json":
+        key = m.group(2)
+        return _key_is_private_key(key) and not _key_is_hashish(key)
+    if name == "private_key_assignment":
+        key, value = m.group(1), m.group(4)
+        if not _key_is_private_key(key) or _key_is_hashish(key):
+            return False
+        return _value_looks_secret(value, 8)
+    if name == "hex_secret_json":
+        key, value = m.group(2), m.group(3)
+        if _key_is_counter(key) or _key_is_hashish(key):
+            return False
+        return _key_has_secret_word(key) and bool(_HEX_SECRET_RE.fullmatch(value))
+    if name == "hex_secret_assignment":
+        key, value = m.group(1), m.group(4)
+        if _key_is_counter(key) or _key_is_hashish(key):
+            return False
+        return _key_has_secret_word(key) and bool(_HEX_SECRET_RE.fullmatch(value))
     return True
 
 
@@ -433,35 +530,54 @@ def _matchers(terms):
     if terms is not None and not isinstance(terms, str):
         known_re = getattr(terms, "_known_re", None)
     if known_re is not None:
-        out.append(("known_secret", known_re, "[REDACTED:known_secret]"))
-    for name, rx in _rules():
-        out.append((name, rx, "[REDACTED:%s]" % name))
+        lits = getattr(terms, "_known_literals", None)
+        if not lits:
+            known = getattr(terms, "_known_secrets", ()) or ()
+            lits = _known_literals(known) or None
+        else:
+            lits = tuple(lits)
+        out.append(("known_secret", known_re, "[REDACTED:known_secret]", lits))
+    for name, rx, literal in _rules():
+        out.append((name, rx, "[REDACTED:%s]" % name, literal))
+    home_lit = _home_literal()
     for hrx in _home_patterns():
-        out.append(("home_path", hrx, "~"))
+        out.append(("home_path", hrx, "~", home_lit))
     term_re = _term_regex(terms)
     if term_re is not None:
-        out.append(("private_term", term_re, "[PRIVATE]"))
+        out.append(("private_term", term_re, "[PRIVATE]", _term_literals(terms)))
     return out
 
 
-def _find_spans(s, matchers):
+def _find_spans(s, matchers, use_prefilter=None):
     """Single matching path shared by scrub() and verify(). Returns non-overlapping
-    (start, end, name, replacement) spans in priority order."""
+    (start, end, name, replacement) spans in priority order. Each matcher's cheap
+    necessary literal is checked against one lowercase copy of s first."""
     if not s:
         return []
+    if use_prefilter is None:
+        use_prefilter = PREFILTER_ENABLED
+    low = s.lower() if use_prefilter else None
     spans = []
     ph = []
     if "[" in s:
         ph = [(m.start(), m.end()) for m in PLACEHOLDER_RE.finditer(s)]
-    for name, rx, repl in matchers:
+    for name, rx, repl, lit in matchers:
+        if rx is None:
+            continue
+        if low is not None and lit:
+            if isinstance(lit, str):
+                if lit not in low:
+                    continue
+            elif not any(x in low for x in lit):
+                continue
         for m in rx.finditer(s):
             a, b = m.start(), m.end()
             if a == b:
                 continue
-            if rx is None:
-                continue
-            if name in ("secret_assignment", "json_secret") and not _match_valid(name, m):
-                continue
+            if name in ("secret_assignment", "json_secret", "private_key_json",
+                        "private_key_assignment", "hex_secret_json", "hex_secret_assignment"):
+                if not _match_valid(name, m):
+                    continue
             if ph:
                 if any(a < pe and b > ps for ps, pe in ph):
                     if any(ps <= a and b <= pe for ps, pe in ph):
@@ -480,40 +596,342 @@ def _placeholder_only(s):
     return PLACEHOLDER_RE.sub("", s).strip() == ""
 
 
+def _sensitive_category(k, v):
+    if not (isinstance(k, str) and isinstance(v, str)):
+        return None
+    if not v.strip() or _placeholder_only(v):
+        return None
+    if _key_is_counter(k) or _key_is_hashish(k):
+        return None
+    if _key_is_private_key(k):
+        return "private_key_json"
+    if SENSITIVE_KEY_RE.search(k):
+        if _value_looks_secret(v, 1):
+            return "json_secret"
+        if _is_hex_secret_text(v):
+            return "hex_secret_json"
+        return None
+    if _key_has_secret_word(k) and _is_hex_secret_text(v):
+        return "hex_secret_json"
+    return None
+
+
 def _sensitive_value(k, v):
-    return (isinstance(k, str) and isinstance(v, str) and bool(SENSITIVE_KEY_RE.search(k))
-            and not _key_is_counter(k) and bool(v.strip()) and not _placeholder_only(v)
-            and _value_looks_secret(v, 1))
+    return _sensitive_category(k, v) is not None
 
 
-def _scrub_str(s, matchers, counts):
-    for _ in range(MAX_SCRUB_PASSES):
-        spans = _find_spans(s, matchers)
+# --------------------------------------------------------------------------
+# Persistent clean-leaf cache (keyed hashes only; never text or terms)
+# --------------------------------------------------------------------------
+_CACHE_STATE = {"dir": None, "key": None, "clean": set(), "pending": set()}
+
+
+def _cache_dir():
+    return os.path.abspath(os.path.expanduser(CACHE_DIR))
+
+
+def _chmod_600(path):
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def _read_salt(salt_path):
+    try:
+        with open(salt_path, encoding="ascii", errors="ignore") as f:
+            text = f.read().strip()
+        if _SALT_RE.fullmatch(text):
+            _chmod_600(salt_path)
+            return bytes.fromhex(text)
+    except OSError:
+        pass
+    return None
+
+
+def _load_or_create_salt(dirpath):
+    salt_path = os.path.join(dirpath, CACHE_SALT_NAME)
+    key = _read_salt(salt_path)
+    if key is not None:
+        return key
+    try:
+        os.makedirs(dirpath, exist_ok=True)
+    except OSError:
+        return None
+    salt = os.urandom(32).hex()
+    try:
+        fd = os.open(salt_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        for _ in range(20):
+            key = _read_salt(salt_path)
+            if key is not None:
+                return key
+            time.sleep(0.01)
+        # Existing salt is corrupt: replace it atomically.
+        tmp = "%s.%d.tmp" % (salt_path, os.getpid())
+        try:
+            with open(tmp, "w", encoding="ascii") as f:
+                f.write(salt)
+            _chmod_600(tmp)
+            os.replace(tmp, salt_path)
+            _chmod_600(salt_path)
+            return bytes.fromhex(salt)
+        except OSError:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            return _read_salt(salt_path)
+    except OSError:
+        return None
+    try:
+        with os.fdopen(fd, "w", encoding="ascii") as f:
+            f.write(salt)
+        _chmod_600(salt_path)
+        return bytes.fromhex(salt)
+    except OSError:
+        try:
+            os.remove(salt_path)
+        except OSError:
+            pass
+        return None
+
+
+def _read_clean_file(path):
+    clean = set()
+    try:
+        with open(path, encoding="ascii", errors="ignore") as f:
+            for line in f:
+                s = line.strip()
+                if _DIGEST_RE.fullmatch(s):
+                    clean.add(s)
+    except OSError:
+        pass
+    return clean
+
+
+def _cache_state():
+    d = _cache_dir()
+    if _CACHE_STATE["dir"] != d:
+        _CACHE_STATE["dir"] = d
+        _CACHE_STATE["pending"] = set()
+        key = _load_or_create_salt(d)
+        _CACHE_STATE["key"] = key
+        if key is None:
+            _CACHE_STATE["clean"] = set()
+        else:
+            _CACHE_STATE["clean"] = _read_clean_file(os.path.join(d, CACHE_CLEAN_NAME))
+    return _CACHE_STATE
+
+
+def _leaf_digest(state, ctx, s):
+    key = state.get("key")
+    if not key:
+        return None
+    try:
+        leaf = s.encode("utf-8", "surrogatepass")
+    except Exception:
+        return None
+    try:
+        h = hmac.new(key, ctx.material, hashlib.sha256)
+        h.update(len(leaf).to_bytes(8, "big"))
+        h.update(leaf)
+        return h.hexdigest()
+    except Exception:
+        return None
+
+
+def _flush_clean_cache():
+    state = _CACHE_STATE
+    pending = state.get("pending")
+    dirpath = state.get("dir")
+    if not pending or not dirpath or not state.get("key"):
+        return
+    data = ("".join(h + "\n" for h in sorted(pending))).encode("ascii")
+    lock_path = os.path.join(dirpath, CACHE_LOCK_NAME)
+    locked = False
+    try:
+        os.makedirs(dirpath, exist_ok=True)
+        deadline = time.time() + 1.0
+        while True:
+            try:
+                fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                os.close(fd)
+                locked = True
+                break
+            except FileExistsError:
+                if time.time() >= deadline:
+                    try:
+                        os.remove(lock_path)
+                    except OSError:
+                        pass
+                    deadline = time.time() + 0.2
+                    try:
+                        fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                        os.close(fd)
+                        locked = True
+                    except OSError:
+                        pass
+                    break
+                time.sleep(0.002)
+            except OSError:
+                break
+        if not locked:
+            return
+        cache_path = os.path.join(dirpath, CACHE_CLEAN_NAME)
+        with open(cache_path, "ab") as f:
+            f.write(data)
+            f.flush()
+        _chmod_600(cache_path)
+        pending.clear()
+    except OSError:
+        pass
+    finally:
+        if locked:
+            try:
+                os.remove(lock_path)
+            except OSError:
+                pass
+
+
+atexit.register(_flush_clean_cache)
+
+
+# --------------------------------------------------------------------------
+# Per-process leaf memoization and scrubbing
+# --------------------------------------------------------------------------
+_SCRUB_LEAF_CACHE = {}
+_VERIFY_LEAF_CACHE = {}
+_CACHE_MISS = object()
+
+
+def clear_memory_caches():
+    _SCRUB_LEAF_CACHE.clear()
+    _VERIFY_LEAF_CACHE.clear()
+
+
+def _terms_parts(terms):
+    if terms is None:
+        return (), ()
+    if isinstance(terms, str):
+        priv = (terms,) if terms else ()
+    else:
+        try:
+            priv = tuple(sorted({t for t in terms if isinstance(t, str) and t}))
+        except TypeError:
+            priv = ()
+    known_raw = getattr(terms, "_known_secrets", ()) if not isinstance(terms, str) else ()
+    known = tuple(sorted({v for v in (known_raw or ()) if isinstance(v, str) and v}))
+    return priv, known
+
+
+def _config_material(terms):
+    priv, known = _terms_parts(terms)
+    chunks = [b"config-v2", VERSION.encode("utf-8"), rules_sha256().encode("ascii")]
+    try:
+        home = os.path.abspath(os.path.expanduser("~")).encode("utf-8", "surrogatepass")
+    except Exception:
+        home = b""
+    chunks.append(home)
+    for group in (priv, known):
+        chunks.append(str(len(group)).encode("ascii"))
+        for item in group:
+            chunks.append(item.encode("utf-8", "surrogatepass"))
+    out = bytearray()
+    for chunk in chunks:
+        out += len(chunk).to_bytes(8, "big")
+        out += chunk
+    return bytes(out)
+
+
+class _Ctx:
+    __slots__ = ("matchers", "material", "cid", "persistent", "pstate")
+
+    def __init__(self, terms, persistent):
+        self.matchers = _matchers(terms)
+        self.material = _config_material(terms)
+        self.cid = hashlib.sha256(self.material).digest()
+        self.persistent = persistent
+        self.pstate = None
+
+
+def _add_items(counts, items):
+    for name, n in items:
+        counts[name] = counts.get(name, 0) + n
+
+
+def _remember_clean(state, ctx, leaf, digest=None):
+    if state is None or not state.get("key"):
+        return
+    if digest is None:
+        digest = _leaf_digest(state, ctx, leaf)
+    if digest:
+        state["clean"].add(digest)
+        state["pending"].add(digest)
+
+
+def _scrub_str(s, ctx, counts):
+    if not s:
+        return s
+    lcache = _SCRUB_LEAF_CACHE.setdefault((ctx.cid, MAX_SCRUB_PASSES), {})
+    hit = lcache.get(s, _CACHE_MISS)
+    if hit is not _CACHE_MISS:
+        out, items = hit
+        _add_items(counts, items)
+        return out
+    digest = None
+    state = None
+    if ctx.persistent:
+        state = ctx.pstate
+        if state is None:
+            state = _cache_state()
+            ctx.pstate = state
+        if state.get("key"):
+            digest = _leaf_digest(state, ctx, s)
+            if digest is not None and digest in state["clean"]:
+                lcache[s] = (s, ())
+                return s
+    current = s
+    local = {}
+    matched = False
+    for _pass in range(MAX_SCRUB_PASSES):
+        spans = _find_spans(current, ctx.matchers)
         if not spans:
-            return s
-        out, pos = [], 0
+            items = tuple(sorted(local.items()))
+            if not matched:
+                _remember_clean(state, ctx, s, digest)
+                lcache[s] = (current, ())
+            else:
+                lcache[s] = (current, items)
+                _add_items(counts, items)
+            return current
+        matched = True
+        pieces, pos = [], 0
         for a, b, name, repl in spans:
-            out.append(s[pos:a])
-            out.append(repl)
+            pieces.append(current[pos:a])
+            pieces.append(repl)
             pos = b
-            counts[name] = counts.get(name, 0) + 1
-        out.append(s[pos:])
-        s = "".join(out)
-    if _find_spans(s, matchers):
-        counts["unresolved"] = counts.get("unresolved", 0) + 1
-        return "[REDACTED:unresolved]"
-    return s
+            local[name] = local.get(name, 0) + 1
+        pieces.append(current[pos:])
+        current = "".join(pieces)
+    if _find_spans(current, ctx.matchers):
+        local["unresolved"] = local.get("unresolved", 0) + 1
+        current = "[REDACTED:unresolved]"
+    items = tuple(sorted(local.items()))
+    lcache[s] = (current, items)
+    _add_items(counts, items)
+    return current
 
 
 def scrub(obj, terms=()):
     """Return (scrubbed copy of obj, {pattern name: replacement count}).
     Recurses into strings, lists, tuples and dict keys and values."""
-    matchers = _matchers(terms)
+    ctx = _Ctx(terms, True)
     counts = {}
 
     def walk(o):
         if isinstance(o, str):
-            return _scrub_str(o, matchers, counts)
+            return _scrub_str(o, ctx, counts)
         if isinstance(o, list):
             return [walk(x) for x in o]
         if isinstance(o, tuple):
@@ -522,36 +940,54 @@ def scrub(obj, terms=()):
             out = {}
             for k, v in o.items():
                 nk = walk(k) if isinstance(k, str) else k
-                if isinstance(v, str) and _sensitive_value(nk, v):
-                    v = "[REDACTED:json_secret]"
-                    counts["json_secret"] = counts.get("json_secret", 0) + 1
-                else:
-                    v = walk(v)
-                out[nk] = v
+                if isinstance(v, str):
+                    cat = _sensitive_category(nk, v)
+                    if cat:
+                        out[nk] = "[REDACTED:%s]" % cat
+                        counts[cat] = counts.get(cat, 0) + 1
+                        continue
+                out[nk] = walk(v)
             return out
         return o
 
-    return walk(obj), counts
+    try:
+        out = walk(obj)
+    finally:
+        _flush_clean_cache()
+    return out, counts
 
 
-def _verify_str(s, matchers, counts):
-    for _a, _b, name, _r in _find_spans(s, matchers):
-        counts[name] = counts.get(name, 0) + 1
+def _verify_str(s, ctx, counts):
+    if not s:
+        return
+    lcache = _VERIFY_LEAF_CACHE.setdefault(ctx.cid, {})
+    hit = lcache.get(s, _CACHE_MISS)
+    if hit is not _CACHE_MISS:
+        _add_items(counts, hit)
+        return
+    local = {}
+    for _a, _b, name, _r in _find_spans(s, ctx.matchers):
+        local[name] = local.get(name, 0) + 1
+    items = tuple(sorted(local.items()))
+    lcache[s] = items
+    _add_items(counts, items)
 
 
-def _verify_obj(o, matchers, counts):
+def _verify_obj(o, ctx, counts):
     if isinstance(o, str):
-        _verify_str(o, matchers, counts)
-    elif isinstance(o, list):
+        _verify_str(o, ctx, counts)
+    elif isinstance(o, (list, tuple)):
         for x in o:
-            _verify_obj(x, matchers, counts)
+            _verify_obj(x, ctx, counts)
     elif isinstance(o, dict):
         for k, v in o.items():
-            _verify_obj(k, matchers, counts)
-            if isinstance(v, str) and _sensitive_value(k, v):
-                counts["json_secret"] = counts.get("json_secret", 0) + 1
-            else:
-                _verify_obj(v, matchers, counts)
+            _verify_obj(k, ctx, counts)
+            if isinstance(v, str):
+                cat = _sensitive_category(k, v)
+                if cat:
+                    counts[cat] = counts.get(cat, 0) + 1
+                    continue
+            _verify_obj(v, ctx, counts)
 
 
 def _decoded_strings(payload_text):
@@ -601,21 +1037,22 @@ def _parse_structured(text):
 
 def verify(payload_text, terms=()):
     """Scan the final serialized payload: decoded JSON strings/keys and sensitive-key
-    dict fields, sharing scrub()'s matching path. Returns {name: count}; {} when clean."""
+    dict fields, sharing scrub()'s matching path. Returns {name: count}; {} when clean.
+    Never uses the persistent clean-leaf cache."""
     if isinstance(payload_text, (bytes, bytearray)):
         payload_text = payload_text.decode("utf-8", "replace")
     if not isinstance(payload_text, str):
         payload_text = json.dumps(payload_text)
-    matchers = _matchers(terms)
+    ctx = _Ctx(terms, False)
     counts = {}
     objs, structured = _parse_structured(payload_text)
     if structured:
         for o in objs:
-            _verify_obj(o, matchers, counts)
+            _verify_obj(o, ctx, counts)
     else:
-        _verify_str(payload_text, matchers, counts)
+        _verify_str(payload_text, ctx, counts)
     names = []
-    for name, _rx, _repl in matchers:
+    for name, _rx, _repl, _lit in ctx.matchers:
         if name not in names:
             names.append(name)
     return {name: counts[name] for name in names if counts.get(name)}
