@@ -74,7 +74,7 @@ Copy-Item -Recurse skills\agent-trace-analyzer "$HOME\.claude\skills\"
 The repo also carries plugin manifests. With the repository added as a marketplace
 (`/plugin marketplace add helmelwa/opencode-trace-analyzer` in Claude Code, or `codex plugin marketplace add
 helmelwa/opencode-trace-analyzer` in a terminal for Codex), install `agent-trace-analyzer@agent-trace-analyzer`.
-For Codex by hand, copy the skill folder into `~/.codex/skills/`. Start a new session after
+For Codex by hand, create `~/.codex/skills/` and copy the skill folder into it (not tested here). Start a new session after
 installing so the skill is discovered.
 
 ## Set the key
@@ -114,7 +114,7 @@ by hand (steps in [RUNBOOK.md](RUNBOOK.md)):
 T="${TMPDIR:-/tmp}/trace-run"; mkdir -p "$T"
 # Q.json is your question file; RUNBOOK.md shows how to write the default five
 python skills/agent-trace-analyzer/scripts/opencode_stats.py --since 7d
-python skills/agent-trace-analyzer/scripts/analyze_traces.py --source opencode --questions Q.json --dry-run --since 7d
+python skills/agent-trace-analyzer/scripts/analyze_traces.py --source opencode --questions Q.json --dry-run --since 7d --out "$T/raven.jsonl"
 python skills/agent-trace-analyzer/scripts/analyze_traces.py --source opencode --questions Q.json --yes --limit 3 --out "$T/raven.jsonl" --report "$T/raven.md"
 python skills/agent-trace-analyzer/scripts/analyze_traces.py --source opencode --questions Q.json --yes --out "$T/raven.jsonl" --report "$T/raven.md"
 python skills/agent-trace-analyzer/scripts/confirm.py --in "$T/raven.jsonl" --questions Q.json --out "$T/confirmed.jsonl" --report "$T/report.md" --threshold 0.8 --yes
@@ -141,8 +141,8 @@ worker processes.
   private-terms file are matched exactly. Patterns alone missed a real password in testing, so
   exact matching is part of the scrubber. This is a safety net, not a guarantee: unknown secrets
   and personal names can remain.
-- **Result files** (`raven.jsonl`, `confirmed.jsonl`, `report.md`, `stats.md`, `run.json`) stay
-  local and contain quotes from your sessions. Keep them out of git and do not share them
+- **Result files** (`raven.jsonl`, `confirmed.jsonl`, `report.md`) stay local and contain quotes from
+  your sessions; `stats.md`, `dry-run.txt` and `run.json` describe your setup. Keep them out of git and do not share them
   unchecked.
 
 ## Limits

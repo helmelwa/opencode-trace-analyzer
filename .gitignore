@@ -1,5 +1,6 @@
 # Result files contain quotes from private sessions. Never commit them.
 raven_results*.jsonl
+raven_results*.run.json
 report*.md
 
 # Secrets

@@ -163,7 +163,7 @@ question needs a rule here before it is used.
 - **setup-specific:** assumes a supervisor/worker setup (subagent, advisor) or Code Mode (`execute`).
 
 `core.json` in `skills/agent-trace-analyzer/questions/` holds nine questions: the six from
-upstream's `examples.json` and three added here. All nine are generic.
+upstream's `examples.json` (three of them reworded) and three added here. All nine are generic.
 
 | id | type | file | held-out status | default |
 |---|---|---|---|---|

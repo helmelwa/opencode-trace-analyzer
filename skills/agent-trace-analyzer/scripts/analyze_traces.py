@@ -58,7 +58,7 @@ if sys.version_info < (3, 8):
 URL = "https://openrouter.ai/api/v1/decisions"
 MODEL = "langchain/raven-1"
 MAX_BYTES = 38 * 1024 * 1024  # API request limit is 40 MB
-EXAMPLES = Path(__file__).resolve().parent.parent / "questions" / "examples.json"
+EXAMPLES = Path(__file__).resolve().parent.parent / "questions" / "core.json"
 
 # ==========================================================================
 # Source adapters. load() returns None to skip, else
@@ -382,7 +382,7 @@ def write_records(path, old, new):
 # Questions
 # --------------------------------------------------------------------------
 def load_examples():
-    return json.load(open(EXAMPLES))
+    return json.load(open(EXAMPLES, encoding="utf-8"))
 
 
 def load_questions(arg):

@@ -67,6 +67,9 @@ API key is needed; the tests use a synthetic fixture with planted fake secrets.
   the default question set.
 - Same command again resumes; answered sessions are not uploaded again. It refuses an output
   directory inside a git repository, so keep it under a temp directory. Optional flags: `--source`, `--db PATH`, `--since 7d`, `--limit N`, `--sample N`, `--questions FILE|ID,...`.
+- `--sample N` takes N session families (a root session with its child sessions), so more than N
+  sessions are uploaded. The dry run shows the exact number. `--limit N` counts sessions.
+- It also writes `questions.json` (the questions used) and `raven.jsonl.run.json` (raven run record).
 
 ## 8. Same steps by hand
 
@@ -80,7 +83,7 @@ python -c "import json, os; d = json.load(open('skills/agent-trace-analyzer/ques
 |---|---|---|
 | variables | `Q=~/trace-questions.json; T="${TMPDIR:-/tmp}/trace-run"; mkdir -p "$T"` | `$Q = "$HOME\trace-questions.json"; $T = "$env:TEMP\trace-run"; New-Item -ItemType Directory -Force $T > $null` |
 | local stats | `python skills/agent-trace-analyzer/scripts/opencode_stats.py` | `python skills\agent-trace-analyzer\scripts\opencode_stats.py` |
-| dry run | `python skills/agent-trace-analyzer/scripts/analyze_traces.py --source opencode --questions "$Q" --dry-run` | `python skills\agent-trace-analyzer\scripts\analyze_traces.py --source opencode --questions "$Q" --dry-run` |
+| dry run | `python skills/agent-trace-analyzer/scripts/analyze_traces.py --source opencode --questions "$Q" --dry-run --out "$T/raven.jsonl"` | `python skills\agent-trace-analyzer\scripts\analyze_traces.py --source opencode --questions "$Q" --dry-run --out "$Taven.jsonl"` |
 | small batch | `python skills/agent-trace-analyzer/scripts/analyze_traces.py --source opencode --questions "$Q" --yes --limit 3 --out "$T/raven.jsonl" --report "$T/raven.md"` | `python skills\agent-trace-analyzer\scripts\analyze_traces.py --source opencode --questions "$Q" --yes --limit 3 --out "$T\raven.jsonl" --report "$T\raven.md"` |
 | full run | `python skills/agent-trace-analyzer/scripts/analyze_traces.py --source opencode --questions "$Q" --yes --out "$T/raven.jsonl" --report "$T/raven.md"` | `python skills\agent-trace-analyzer\scripts\analyze_traces.py --source opencode --questions "$Q" --yes --out "$T\raven.jsonl" --report "$T\raven.md"` |
 | confirm | `python skills/agent-trace-analyzer/scripts/confirm.py --in "$T/raven.jsonl" --questions "$Q" --out "$T/confirmed.jsonl" --report "$T/report.md" --threshold 0.8 --yes` | `python skills\agent-trace-analyzer\scripts\confirm.py --in "$T\raven.jsonl" --questions "$Q" --out "$T\confirmed.jsonl" --report "$T\report.md" --threshold 0.8 --yes` |
@@ -101,13 +104,13 @@ rerun before the full run. `--markers` is `none` by default; `--concurrency` def
 ## 11. Verify secret scrubbing locally
 
 - `tests/test_scrub.py` plants fake secrets and fails if any survives the scrubber's second scan.
-- Dump scrubbed segments locally (no upload): `python skills/agent-trace-analyzer/scripts/analyze_traces.py --source opencode --questions "$Q" --dump-dir "$T/dump"` (PowerShell: `\` paths; it refuses a directory inside a git repo). Then scan the dump: bash `python skills/agent-trace-analyzer/scripts/scrub.py --check "$T"/dump/*.txt`; PowerShell `python skills\agent-trace-analyzer\scripts\scrub.py --check (Get-ChildItem "$T\dump" -Filter *.txt).FullName`. Exit code 0 means nothing matched.
+- Dump scrubbed segments locally (no upload; `$Q` and `$T` are set in step 8): `python skills/agent-trace-analyzer/scripts/analyze_traces.py --source opencode --questions "$Q" --dump-dir "$T/dump"` (PowerShell: `\` paths; it refuses a directory inside a git repo). Then scan the dump: bash `python skills/agent-trace-analyzer/scripts/scrub.py --check "$T"/dump/*.txt`; PowerShell `python skills\agent-trace-analyzer\scripts\scrub.py --check (Get-ChildItem "$T\dump" -Filter *.txt).FullName`. Exit code 0 means nothing matched.
 
 ## 12. Troubleshooting
 
 - `OpenCode database not found`: pass `--db PATH`. `--exclude-current needs OPENCODE_SESSION_ID`: run inside OpenCode (it sets the variable) or pass `--exclude <prefix>` or `--exclude-file FILE`; from OpenCode, when analyzing Claude Code or Codex, leave `--exclude-current` off.
 - `Set OPENROUTER_API_KEY...`: set the key in this terminal, outside the chat.
 - `refusing ... inside a git repository`: choose an output directory outside any repository.
-- Garbled non-ASCII text: run `chcp 65001` or set `$env:PYTHONUTF8 = "1"`.
+- Garbled non-ASCII text: in PowerShell run `chcp 65001` in that window first.
 - `private terms file not found`: expected when the optional file is absent; a path set in `TRACE_PRIVATE_TERMS` must exist.
 - Request failed or blocked: run the same command again; only missing or failed work is retried.

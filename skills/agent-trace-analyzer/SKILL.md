@@ -93,7 +93,7 @@ python <skill-dir>/scripts/pipeline.py --out-dir "${TMPDIR:-/tmp}/trace-run"
   OpenRouter's Gemini decision model. Stay within the authorized scope.
 - **Add `--yes` to the same command.** It runs a raven batch of 3, the full raven run, and the
   Gemini confirmation. Outputs in that DIR: `stats.md`, `dry-run.txt`, `raven.jsonl`,
-  `confirmed.jsonl`, `report.md`, `run.json`.
+  `confirmed.jsonl`, `report.md`, `run.json`, `questions.json`, `raven.jsonl.run.json`.
 - Running it again with the same DIR resumes; answered sessions are not uploaded again.
 - **Report only confirmed findings** from `report.md`. Read every quote before repeating it.
   `report.md` counts confirmed, unsure, rejected, stale and unconfirmed per question, and lists
@@ -180,7 +180,7 @@ separate segments (more requests; dry run first). `confirm.py --threshold` defau
 
 Use `python` instead of `python3`; in PowerShell set the key with `$env:OPENROUTER_API_KEY = "..."`
 and write results under `$env:TEMP`. Scripts write UTF-8 and set terminal streams to UTF-8; if
-text looks garbled, run `chcp 65001` or set `$env:PYTHONUTF8 = "1"`.
+text looks garbled in PowerShell, run `chcp 65001` in that window first.
 
 ## Notes
 
