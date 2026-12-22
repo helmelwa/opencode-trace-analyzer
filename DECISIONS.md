@@ -11,7 +11,8 @@ the evidence.
     exists; none was collected.
 
 - **raven-1 proposes, Gemini confirms each quote.**
-  - Reason: no question reached the 80% confirmation bar with raven alone.
+  - Reason: at most 52.9% of raven's quoted findings were confirmed for any question. The 80% bar was
+    carried over from the labelling protocol after the result was known (`METHOD.md` §7).
   - Evidence: held-out set of 717 segments from a second machine; 264 located quoted findings out
     of 266 (2 could not be located). Highest confirmed rate: `perceived_error` 9/17 (52.9%);
     `durable_preference` 2/4, `setup_friction` 14/80, `overclaimed_success` 5/29,

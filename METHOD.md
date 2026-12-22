@@ -87,8 +87,9 @@ No human or chat-model labelling is used. Instead, two decision models are chain
    together with its surrounding text to `google/gemini-decision-2`, asking whether the quote
    supports the finding. A finding with support score ≥ 0.8 is **confirmed**; ≤ 0.2 is
    **rejected**; in between is **unsure**. Two side scores (the quote is only a rule; the quote is
-   an open disclosure) are stored for reading and never change the status. A quote no longer found in the session is **stale** and never sent; a finding with no quote is
-   **unverified** and not reported. `confirm.py` handles yes/no (`noul`) questions only.
+   an open disclosure) are stored for reading and never change the status. A quote no longer
+   found in the session is **stale** and never sent; a finding with no quote is **unverified** and
+   not reported. `confirm.py` handles yes/no (`noul`) questions only.
 3. **Only confirmed findings are reported.**
 
 What this does not prove:
@@ -104,7 +105,11 @@ What this does not prove:
 
 ## 7. Acceptance bars
 
-Fixed before the two-model check ran:
+The 80% and 60% levels were fixed on 2026-12-21 for the labelling protocol (16 and 12 correct out
+of 20). They were carried over to the two-model check on 2026-12-22, **after** its result was
+known, together with the meaning of each level below. Read them as a description of this result,
+not as a test announced in advance. No question reached 60%, so the choice of level does not change
+the conclusion. For the next held-out run they are fixed.
 
 - **At least 80% of quoted raven findings confirmed** = raven usable alone for that question.
 - **60-79%** = experimental.
@@ -132,6 +137,11 @@ between.
 | ignored_standing_instruction | 105 | 7 | 53 | 45 | 6.7% |
 
 `task_completed` and `skill_correction` were not checked.
+
+The table comes from the prototype of the confirm step. The shipped `confirm.py`, run on the same
+raven answers, confirmed 43 instead of 45: `perceived_error` 9, `unverified_deliverable` 5,
+`setup_friction` 15, `overclaimed_success` 4, `durable_preference` 2, `pushed_work_to_user` 1,
+`ignored_standing_instruction` 7. The default set below was chosen after seeing these results.
 
 Consequence: no question reached the 80% bar, so no question may be used from raven alone; every
 reported finding goes through the confirm step.
@@ -217,7 +227,7 @@ Scrubbing rules (implemented in `scripts/scrub.py` and `scripts/scrub_rules.json
 
 ## Changelog
 
-- 2026-12-21: initial frozen protocol. All bars fixed here; no question has been scored against
+- 2026-12-21: initial frozen protocol. All labelling bars fixed here; no question has been scored against
   labels yet.
 - 2026-12-22, before any held-out run:
   - Marker A/B test on the dev set, 85 comparable segments: `perceived_error` 1 changed side,
@@ -230,7 +240,9 @@ Scrubbing rules (implemented in `scripts/scrub.py` and `scripts/scrub_rules.json
   - The held-out set is a second machine's sessions, minus a seeded sample of 60 families moved to
     the dev set and minus sessions already mentioned in earlier work. Held-out answers do not
     change wording or bars.
-- 2026-12-22: labelling dropped by the owner's decision before any label was collected. Human and
+- 2026-12-22, after the held-out raven run: labelling dropped by the owner's decision before any
+  label was collected. The bars were carried over to the two-model check after its result was known
+  (§7), which departs from §12. Human and
   chat-model labelling, blind labellers and kappa are removed; the two-model check (§6) replaces
   them. Held-out results (§8): none of the seven checked questions reached 80% confirmed, max
   52.9% (`perceived_error` 9/17); `durable_preference` (2/4) and `pushed_work_to_user` (1/7) also
