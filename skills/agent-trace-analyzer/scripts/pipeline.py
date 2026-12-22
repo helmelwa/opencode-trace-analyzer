@@ -276,7 +276,7 @@ def main(argv=None):
             print("step 1/6 stats: already done (%s)" % stats_out)
         else:
             code, out = _run(plan["stats"])
-            stats_out.write_text(out, encoding="utf-8", newline="\n")
+            stats_out.write_bytes(out.encode("utf-8"))
             print("step 1/6 stats -> %s" % stats_out)
             if code != 0:
                 sys.exit("opencode_stats.py failed (exit %d); output in %s" % (code, stats_out))
@@ -288,7 +288,7 @@ def main(argv=None):
         print("step 2/6 dry run: already done (%s)" % dry_out)
     else:
         code, out = _run(plan["dry_run"])
-        dry_out.write_text(out, encoding="utf-8", newline="\n")
+        dry_out.write_bytes(out.encode("utf-8"))
         if code != 0:
             print(out)
             sys.exit("analyze_traces.py --dry-run failed (exit %d); output in %s" % (code, dry_out))
